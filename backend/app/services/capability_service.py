@@ -36,7 +36,12 @@ class CapabilityService:
     def list_user_skills(self, *, user_id: int | None = None, platform_id: int | None = None, external_user_id: str | None = None) -> list[dict[str, Any]]:
         principal = self._principal_key(user_id=user_id, platform_id=platform_id, external_user_id=external_user_id)
         root = settings.resolved_storage_root / "users" / principal / "skills"
-        return [dict(item, source="user", scope="user") for item in skill_loader.load_directory(root, source="user")]
+        local = [dict(item, source="user", scope="user") for item in skill_loader.load_directory(root, source="user")]
+        from app.services.market_skill_workspace import market_skill_workspace
+        key = market_skill_workspace.principal(dict(user_id=user_id, platform_id=platform_id, external_user_id=external_user_id))
+        if key:
+            local.extend(market_skill_workspace.catalog("user", key))
+        return local
 
     def install_skill(self, *, raw_bytes: bytes, filename: str, user_id: int | None = None, platform_id: int | None = None, external_user_id: str | None = None) -> list[dict[str, Any]]:
         if not raw_bytes:
@@ -53,6 +58,10 @@ class CapabilityService:
         return self.list_user_skills(user_id=user_id, platform_id=platform_id, external_user_id=external_user_id)
 
     def delete_skill(self, name: str, *, user_id: int | None = None, platform_id: int | None = None, external_user_id: str | None = None) -> bool:
+        from app.services.market_skill_workspace import market_skill_workspace
+        key = market_skill_workspace.principal(dict(user_id=user_id, platform_id=platform_id, external_user_id=external_user_id))
+        if key and market_skill_workspace.remove("user", key, name):
+            return True
         root = self._root(self._principal_key(user_id=user_id, platform_id=platform_id, external_user_id=external_user_id)) / "skills"
         normalized = self._slugify(name)
         loaded_by_dir = {

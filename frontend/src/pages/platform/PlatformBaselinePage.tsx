@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { useParams } from "react-router-dom";
 
@@ -6,6 +6,7 @@ import { BaselineContextMenu } from "../../components/admin/BaselineContextMenu"
 import { BaselineManager } from "../../components/admin/BaselineManager";
 import { BaselineMoveModal } from "../../components/admin/BaselineMoveModal";
 import { SkillUploadModal } from "../../components/admin/SkillUploadModal";
+import { PlatformPresetSkills } from "../../components/admin/PlatformPresetSkills";
 import { useAppPreferences } from "../../i18n";
 import { TabPageShell, usePlatformDetail } from "./TabPageShell";
 import { usePlatformBaseline } from "./hooks";
@@ -16,6 +17,7 @@ export default function PlatformBaselinePage() {
   const platformId = Number(params.platformId);
   const { platform } = usePlatformDetail();
   const baseline = usePlatformBaseline(Number.isFinite(platformId) ? platformId : null);
+  const [presetSize, setPresetSize] = useState(0);
 
   // 面包屑解析
   const breadcrumbs = useMemo(() => {
@@ -47,7 +49,7 @@ export default function PlatformBaselinePage() {
         <BaselineManager
           activePlatform={platform}
           baselineError={baseline.error}
-          totalSizeBytes={baseline.entries.reduce((sum, item) => sum + (item.kind === "file" ? item.size ?? 0 : 0), 0)}
+          totalSizeBytes={presetSize + baseline.entries.reduce((sum, item) => sum + (item.kind === "file" ? item.size ?? 0 : 0), 0)}
           fileManagerRef={baseline.fileManagerRef}
           breadcrumbs={breadcrumbs}
           currentDirectoryChildren={currentDirectoryChildren}
@@ -71,6 +73,7 @@ export default function PlatformBaselinePage() {
           onSaveText={() => void baseline.handleSaveText()}
           onClosePreview={() => { baseline.setSelectedPath(""); }}
         />
+        <PlatformPresetSkills platformId={platformId} onSize={setPresetSize} />
       </TabPageShell>
 
       {/* 弹窗与右键菜单挂到 body：玻璃卡的 backdrop-filter 会困住 fixed 定位的后代 */}

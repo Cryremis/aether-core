@@ -51,7 +51,7 @@ def preview_artifact(artifact: Path, file_path: str | None) -> dict:
         return _preview({path: member.file_size for path, member in members.items()}, read, file_path)
 
 
-def preview_installed(skill: dict, file_path: str | None) -> dict:
+def preview_installed(skill: dict, file_path: str | None, *, file_reader=None) -> dict:
     if not skill.get("path"):
         raw = skill.get("content", "").encode("utf-8")
         return _preview({"SKILL.md": len(raw)}, lambda _: raw[:PREVIEW_BYTES + 1], file_path)
@@ -64,6 +64,8 @@ def preview_installed(skill: dict, file_path: str | None) -> dict:
         target = root / path
         if root not in target.resolve().parents or target.is_symlink():
             raise FileNotFoundError("技能包中没有该文件")
+        if file_reader is not None:
+            return file_reader(target, PREVIEW_BYTES + 1)
         with target.open("rb") as stream:
             return stream.read(PREVIEW_BYTES + 1)
 

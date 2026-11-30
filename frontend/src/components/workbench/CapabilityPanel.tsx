@@ -4,7 +4,7 @@ import JSZip from "jszip";
 
 import {
   connectMcp, deleteMcp, deleteSessionSkill, deleteUserSkill, installExtension,
-  listCapabilities, listExtensions, publishExtension, revokeMcpOAuth, saveMcp,
+  listCapabilities, listExtensions, publishExtension, resetWorkspaceSkill, revokeMcpOAuth, saveMcp, savePersonalSkill, setExtensionStatus,
   startMcpOAuth, uploadUserSkill, type ExtensionEntry, type McpCapability,
 } from "../../api/client";
 import type { SkillItem } from "../../pages/workbench/types";
@@ -210,6 +210,14 @@ export function CapabilityPanel({ sessionId, skills, isEmbedMode, onUploadSessio
           <div className="flex-row"><button type="button" className="capability-preview-link" title={`${item.name} 详情`} onClick={() => setPreview({ skill: item })}>{item.name}</button><span className="badge">{item.source}</span><input type="checkbox" checked={!disabled.includes(key)} onChange={() => toggle(key)} aria-label={`启用 ${item.name}`} /></div>
           <p className="desc">{item.description}</p>
           {item.source === "user" || item.source === "upload" ? <button className="action-button small" onClick={() => void (item.source === "user" ? deleteUserSkill(item.name) : deleteSessionSkill(sessionId, item.name)).then(refresh).catch((reason) => setError(reason.message))}>删除</button> : null}
+          {item.market_entry_id && (item.source === "user" || item.source === "upload") && <button className="action-button small"
+            onClick={() => void savePersonalSkill(item.market_entry_id!, sessionId).then(() => { setNotice("已保存个人版本"); return refresh(); }).catch((reason) => setError(reason.message))}>保存为我的版本</button>}
+          {item.market_entry_id && (item.source === "user" || item.source === "upload") && <button className="action-button small"
+            onClick={() => {
+              if (window.confirm("恢复当前安装版本？工作区将使用干净的技能目录。")) {
+                void resetWorkspaceSkill(item.market_entry_id!, sessionId).then(refresh).catch((reason) => setError(reason.message));
+              }
+            }}>恢复当前安装版本</button>}
         </article>;
       })}</div>
 
@@ -370,6 +378,24 @@ function StoreDialog({ sessionId, extensions, loading, error, notice, onPublish,
   const [installingId, setInstallingId] = useState<string | null>(null);
   const [installedIds, setInstalledIds] = useState<string[]>([]);
   const [selectedScopes, setSelectedScopes] = useState<Record<string, Scope>>({});
+  const [managed, setManaged] = useState<ExtensionEntry[] | null>(null);
+  const [managing, setManaging] = useState(false);
+
+  async function loadManaged() {
+    setManaged((await listExtensions({ sessionId, managed: true })).data);
+  }
+
+  async function manageStatus(item: ExtensionEntry) {
+    setManaging(true);
+    try {
+      await setExtensionStatus(item, { sessionId });
+      await Promise.all([loadManaged(), refresh()]);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setManaging(false);
+    }
+  }
 
   const keyword = query.trim().toLowerCase();
   const hasFilter = Boolean(keyword) || kindFilter !== "all";
@@ -421,12 +447,25 @@ function StoreDialog({ sessionId, extensions, loading, error, notice, onPublish,
           <Icons.Upload />
           <span>发布拓展</span>
         </button>
+        <button type="button" className="market-publish-toggle"
+          onClick={() => managed ? setManaged(null) : void loadManaged().catch((reason: Error) => setError(reason.message))}>
+          {managed ? "返回市场" : "管理发布"}
+        </button>
       </div>
 
       <div className="market-dialog__body">
         {error ? <p className="market-dialog__error">{error}</p> : null}
         {notice ? <p className="market-dialog__notice">{notice}</p> : null}
-        {loading ? <div className="market-grid">
+        {managed ? <div className="market-grid">
+          {managed.length === 0 && <p>暂无可管理的拓展</p>}
+          {managed.map((item) => <article className="market-card" key={item.entry_id}>
+            <strong>{item.name}</strong>
+            <span>{item.status === "unlisted" ? "已下架" : "已上架"} · v{item.current_version}</span>
+            <button className="action-button small" disabled={managing} onClick={() => void manageStatus(item)}>
+              {item.status === "unlisted" ? "重新上架" : "下架"}
+            </button>
+          </article>)}
+        </div> : loading ? <div className="market-grid">
           {[0, 1, 2, 3].map((index) => <div className="market-card market-card--skeleton" key={index} />)}
         </div> : filtered.length === 0 ? <div className="market-empty">
           <span className="market-empty__icon"><Icons.Store /></span>

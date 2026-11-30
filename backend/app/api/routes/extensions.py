@@ -14,6 +14,9 @@ from app.services.skill_loader import SkillValidationError
 from app.services.skill_preview import preview_artifact
 from app.services.store import store_service
 from app.services.session_service import session_service
+from app.services.market_skill_workspace import market_skill_workspace
+from app.services.workspace_runtime_service import workspace_runtime_service
+from app.services.durable_io import durable_io
 from app.api.routes.capabilities import _identity, _platform, _session, _session_record
 
 
@@ -78,6 +81,14 @@ def list_extensions(session_id: str | None = None, platform_id: int | None = Non
     return ApiResponse(message="拓展市场", data=[_public_entry(item) for item in extension_store_service.list_entries(_context(auth, session_id, platform_id))])
 
 
+@router.get("/managed")
+def list_managed_extensions(session_id: str | None = None, platform_id: int | None = None,
+                            auth: AuthContext = Depends(get_auth_context)) -> ApiResponse:
+    scope = _context(auth, session_id, platform_id, readonly=True)
+    return ApiResponse(message="管理拓展", data=[
+        _public_entry(item) for item in extension_store_service.managed_entries(scope, _author(auth))])
+
+
 @router.post("")
 async def publish_extension(kind: str = Form(...), name: str = Form(...), description: str = Form(""), version: str = Form("1.0.0"), artifact: UploadFile = File(...), session_id: str | None = None, platform_id: int | None = None, maintenance_policy: str | None = Form(None), entry_id: str | None = Form(None), expected_revision: int | None = Form(None), base_version: str | None = Form(None), idempotency_key: str | None = Form(None), auth: AuthContext = Depends(get_auth_context)) -> ApiResponse:
     try:
@@ -99,14 +110,47 @@ def install_extension(entry_id: str, scope: str, session_id: str | None = None, 
         raise HTTPException(status_code=400, detail="会话安装需要 session_id")
     if scope == "platform" and platform_id is None:
         raise HTTPException(status_code=400, detail="平台安装需要 platform_id")
-    session = _session(session_id, auth) if scope == "session" and session_id else None
+    session = _session(session_id, auth) if scope in {"session", "user"} and session_id else None
     platform = _platform(platform_id, auth) if scope == "platform" and platform_id is not None else None
     try:
         result = extension_store_service.install(entry_id, scope=scope, session=session, platform_key=platform["platform_key"] if platform else None, identity=identity, platform_id=_context(auth, session_id, platform_id), version=version)
-        if session: session_service.persist(session)
-    except (ValueError, FileNotFoundError, json.JSONDecodeError) as exc:
+        if session and scope == "session":
+            session_service.persist(session)
+    except (ValueError, RuntimeError, FileNotFoundError, json.JSONDecodeError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return ApiResponse(message="拓展已安装", data=result)
+
+
+@router.post("/{entry_id}/save-personal")
+async def save_personal_skill(entry_id: str, session_id: str, auth: AuthContext = Depends(get_auth_context)) -> ApiResponse:
+    session = _session(session_id, auth)
+    workspace = session.workspace
+    principal = market_skill_workspace.principal(_identity(auth))
+    if workspace is None or not principal:
+        raise HTTPException(status_code=400, detail="工作区尚未初始化。")
+    try:
+        async with workspace_runtime_service.skill_edit_lock(workspace):
+            result = await durable_io(market_skill_workspace.save_personal, workspace, principal, entry_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return ApiResponse(message="已保存个人版本", data=result)
+
+
+@router.post("/{entry_id}/reset-workspace")
+async def reset_workspace_skill(entry_id: str, session_id: str, auth: AuthContext = Depends(get_auth_context)) -> ApiResponse:
+    session = _session(session_id, auth)
+    if session.workspace is None:
+        raise HTTPException(status_code=400, detail="工作区尚未初始化。")
+    try:
+        async with workspace_runtime_service.skill_edit_lock(session.workspace):
+            result = await durable_io(market_skill_workspace.reset, session.workspace, entry_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return ApiResponse(message="已恢复当前安装版本", data=result)
 
 
 @router.get("/{entry_id}")

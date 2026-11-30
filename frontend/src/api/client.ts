@@ -1097,7 +1097,7 @@ export async function revokeMcpOAuth(name: string, sessionId: string) {
   return response.json();
 }
 
-export type ExtensionEntry = { maintenance_policy?: "creator_only" | "platform_members"; revision?: number; entry_id: string; kind: "skill" | "mcp"; name: string; description: string; submitter_user_id: number | null; submitter_name: string; submitter_account?: string | null; current_version: string; usage_count: number; updated_at: string };
+export type ExtensionEntry = { status?: "active" | "unlisted"; maintenance_policy?: "creator_only" | "platform_members"; revision?: number; entry_id: string; kind: "skill" | "mcp"; name: string; description: string; submitter_user_id: number | null; submitter_name: string; submitter_account?: string | null; current_version: string; usage_count: number; updated_at: string };
 
 export type PreviewFile = { path: string; text: string | null; truncated: boolean };
 export type CapabilityPreview = {
@@ -1130,13 +1130,49 @@ export async function getExtensionPreview(entryId: string, options: { sessionId?
   return response.json() as Promise<{ data: CapabilityPreview }>;
 }
 
-export async function listExtensions(options: { sessionId?: string; platformId?: number } = {}) {
+export async function listExtensions(options: { sessionId?: string; platformId?: number; managed?: boolean } = {}) {
   const query = new URLSearchParams();
   if (options.sessionId) query.set("session_id", options.sessionId);
   if (options.platformId) query.set("platform_id", String(options.platformId));
-  const response = await apiFetch(`/extensions?${query}`);
+  const response = await apiFetch(`/extensions${options.managed ? "/managed" : ""}?${query}`);
   if (!response.ok) throw new Error(await readErrorMessage(response, `获取拓展市场失败: ${response.status}`));
   return response.json() as Promise<{ data: ExtensionEntry[] }>;
+}
+
+export async function setExtensionStatus(item: ExtensionEntry, options: { sessionId?: string; platformId?: number }) {
+  const query = new URLSearchParams();
+  if (options.sessionId) query.set("session_id", options.sessionId);
+  if (options.platformId) query.set("platform_id", String(options.platformId));
+  const response = await apiFetch(`/extensions/${encodeURIComponent(item.entry_id)}?${query}`, {
+    method: "PATCH", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ expected_revision: item.revision, status: item.status === "unlisted" ? "active" : "unlisted" }),
+  });
+  if (!response.ok) throw new Error(await readErrorMessage(response, "更新市场状态失败"));
+}
+
+export async function savePersonalSkill(entryId: string, sessionId: string) {
+  const query = new URLSearchParams({ session_id: sessionId });
+  const response = await apiFetch(`/extensions/${encodeURIComponent(entryId)}/save-personal?${query}`, { method: "POST" });
+  if (!response.ok) throw new Error(await readErrorMessage(response, "保存个人技能失败"));
+}
+
+export async function resetWorkspaceSkill(entryId: string, sessionId: string) {
+  const query = new URLSearchParams({ session_id: sessionId });
+  const response = await apiFetch(`/extensions/${encodeURIComponent(entryId)}/reset-workspace?${query}`, { method: "POST" });
+  if (!response.ok) throw new Error(await readErrorMessage(response, "恢复工作区技能失败"));
+}
+
+export type PresetSkill = { entry_id: string; name: string; version: string; current_version: string; status: string; paused: number; size: number };
+
+export async function getPlatformPresetSkills(platformId: number) {
+  const response = await apiFetch(`/platforms/${platformId}/baseline/preset-skills`);
+  if (!response.ok) throw new Error(await readErrorMessage(response, "读取预置技能失败"));
+  return response.json() as Promise<{ data: { entries: PresetSkill[]; total_size: number } }>;
+}
+
+export async function removePlatformPresetSkill(platformId: number, entryId: string) {
+  const response = await apiFetch(`/platforms/${platformId}/baseline/preset-skills/${encodeURIComponent(entryId)}`, { method: "DELETE" });
+  if (!response.ok) throw new Error(await readErrorMessage(response, "移除预置技能失败"));
 }
 
 export async function installExtension(entryId: string, scope: "user" | "session" | "platform", options: { sessionId?: string; platformId?: number; version?: string } = {}) {

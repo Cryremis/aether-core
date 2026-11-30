@@ -5,6 +5,7 @@ import pytest
 from app.core.config import settings
 from app.services.capability_service import CapabilityValidationError, capability_service
 from app.services.extension_store_service import extension_store_service
+from app.services.market_skill_workspace import market_skill_workspace
 from app.services.session_service import session_service
 from app.services.session_types import AgentSession
 from app.services.store import store_service
@@ -52,13 +53,34 @@ def test_mcp_rejects_insecure_remote_and_shell_string(tmp_path):
         capability_service.upsert_mcp({"name": "bad", "transport": "stdio", "command": ["node"], "env": {"--privileged": "1"}}, user_id=1)
 
 
-def test_store_publish_and_install_increments_usage(tmp_path):
+def test_store_publish_and_install_increments_usage(tmp_path, monkeypatch):
     initialize(tmp_path)
+    monkeypatch.setattr(market_skill_workspace, "_require_host", lambda: None)
+    monkeypatch.setattr(market_skill_workspace, "probe", lambda _: None)
     entry = extension_store_service.publish(kind="skill", name="store-skill", description="demo", version="1.0.0", submitter_user_id=1, raw_bytes=SKILL, filename="SKILL.md")
     extension_store_service.install(entry["entry_id"], scope="user", identity={"user_id": 7})
     refreshed = next(item for item in extension_store_service.list_entries() if item["entry_id"] == entry["entry_id"])
     assert refreshed["usage_count"] == 1
     assert capability_service.list_user_skills(user_id=7)[0]["name"] == "persistent-skill"
+    assert market_skill_workspace.installations("user", "user:7")[0]["version"] == "1.0.0"
+    assert not (settings.resolved_storage_root / "users" / "user_7" / "skills").exists()
+
+
+def test_market_skill_install_leaves_no_copy_or_reference_when_mount_probe_fails(tmp_path, monkeypatch):
+    initialize(tmp_path)
+    monkeypatch.setattr(market_skill_workspace, "_require_host", lambda: None)
+
+    def fail_probe(_):
+        raise RuntimeError("OverlayFS probe failed")
+
+    monkeypatch.setattr(market_skill_workspace, "probe", fail_probe)
+    entry = extension_store_service.publish(kind="skill", name="store-skill", description="demo", version="1.0.0", submitter_user_id=1, raw_bytes=SKILL, filename="SKILL.md")
+    with pytest.raises(RuntimeError, match="OverlayFS probe failed"):
+        extension_store_service.install(entry["entry_id"], scope="user", identity={"user_id": 7})
+
+    assert market_skill_workspace.installations("user", "user:7") == []
+    assert not (settings.resolved_storage_root / "users" / "user_7" / "skills").exists()
+    assert extension_store_service.list_entries()[0]["usage_count"] == 0
 
 
 def test_mcp_secrets_are_encrypted_and_never_returned(tmp_path):

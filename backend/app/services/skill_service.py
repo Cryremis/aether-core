@@ -128,6 +128,9 @@ class SkillService:
     def delete_uploaded_skill(self, session: AgentSession, skill_name: str) -> bool:
         if session.workspace is None:
             return False
+        from app.services.market_skill_workspace import market_skill_workspace
+        if market_skill_workspace.remove("session", session.workspace.workspace_id, skill_name):
+            return True
         normalized = self._slugify(skill_name)
         isolated_root = self.session_skill_root(session)
         for item in self._load_skills_from_disk(isolated_root, source="upload"):
@@ -154,7 +157,7 @@ class SkillService:
             available = ", ".join(item["name"] for item in self._all_skill_definitions(session))
             raise RuntimeError(f"技能 {skill_name} 不存在。当前可用技能: {available}")
 
-        if session.workspace and skill.get("path"):
+        if session.workspace and skill.get("path") and not skill.get("market_view"):
             source = Path(skill["path"]).parent.resolve()
             if not source.is_relative_to(session.workspace.root.resolve()):
                 from app.services.shared_skill_service import shared_skill_service
@@ -199,7 +202,15 @@ class SkillService:
 
         for item in self._all_skill_definitions(session, readonly=True):
             if item["name"] == name and item["source"] == source:
-                preview = preview_installed(item if source != "host" else dict(item, path=None), file_path)
+                reader = None
+                if item.get("market_view"):
+                    from app.services.market_skill_workspace import market_skill_workspace
+                    def reader(path, limit):
+                        data = market_skill_workspace.read(session.workspace, path, limit)
+                        if data is None:
+                            raise FileNotFoundError("技能文件不可用，请刷新后重试。")
+                        return data
+                preview = preview_installed(item if source != "host" else dict(item, path=None), file_path, file_reader=reader)
                 return {**self._to_card(item).model_dump(), **preview}
         raise FileNotFoundError("当前会话中没有该技能")
 
@@ -212,11 +223,11 @@ class SkillService:
         skills = [*self._built_in_skills, *session.host_skills, *session.platform_skills]
         try:
             from app.services.capability_service import capability_service
-            skills.extend(capability_service.list_user_skills(
+            skills.extend(item for item in capability_service.list_user_skills(
                 user_id=getattr(session, "owner_user_id", None),
                 platform_id=getattr(session, "platform_id", None),
                 external_user_id=getattr(session, "external_user_id", None),
-            ))
+            ) if not item.get("market_view"))
         except Exception:
             pass
         platform_skill_names = {self._slugify(s.get("name", "")) for s in session.platform_skills}
@@ -229,6 +240,9 @@ class SkillService:
             skills.extend(workspace_skills)
         else:
             skills.extend(session.uploaded_skills)
+        if session.workspace is not None:
+            from app.services.market_skill_workspace import market_skill_workspace
+            skills.extend(market_skill_workspace.definitions(session.workspace))
         deduped: dict[str, dict[str, Any]] = {}
         disabled = set(session.disabled_capability_ids)
         for item in skills:
@@ -386,6 +400,7 @@ class SkillService:
 
     def _to_card(self, item: dict[str, Any]) -> SkillCard:
         return SkillCard(
+            market_entry_id=item.get("market_entry_id"),
             name=item["name"],
             description=item["description"],
             source=item["source"],

@@ -37,6 +37,8 @@ def unpack_package(root: Path, filename: str, raw: bytes) -> list[Path]:
                     target = root.joinpath(*PurePosixPath(name).parts)
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_bytes(archive.read(member))
+                    if (member.external_attr >> 16) & 0o111:
+                        target.chmod(0o755)
         except zipfile.BadZipFile as exc:
             raise SkillValidationError("无效的 zip 技能包") from exc
     else:

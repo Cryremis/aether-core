@@ -155,7 +155,10 @@ class FileService:
         if target_path.is_dir():
             raise IsADirectoryError("目标路径是目录，请改用 list 工具。")
 
-        return target_path.read_text(encoding="utf-8", errors="replace")
+        from app.services.market_skill_workspace import market_skill_workspace
+        projected = market_skill_workspace.read(session.workspace, target_path)
+        return (projected.decode("utf-8", errors="replace") if projected is not None
+                else target_path.read_text(encoding="utf-8", errors="replace"))
 
     def read(
         self,
@@ -198,7 +201,9 @@ class FileService:
         if target_path.is_dir():
             raise IsADirectoryError("目标路径是目录，请改用 list 工具。")
 
-        data = target_path.read_bytes()
+        from app.services.market_skill_workspace import market_skill_workspace
+        projected = market_skill_workspace.read(session.workspace, target_path)
+        data = target_path.read_bytes() if projected is None else projected
         decoded = data.decode("utf-8", errors="replace")
         lines = decoded.splitlines()
         total_lines = len(lines)
@@ -252,9 +257,13 @@ class FileService:
         workspace_dir = sandbox_manager.ensure_within_workspace(session.workspace, session.workspace.root / relative_dir)
         baseline_dir = self._baseline_path_for_relative(session, relative_dir)
         from app.services.shared_skill_service import shared_skill_service
+        from app.services.market_skill_workspace import market_skill_workspace
         shared = shared_skill_service.resolve(session.workspace, relative_dir)
         if shared is not None:
             workspace_dir, baseline_dir = shared, None
+        skill_path = market_skill_workspace.resolve(session.workspace, relative_dir)
+        if skill_path is not None:
+            workspace_dir, baseline_dir = skill_path, None
         tombstones = set(workspace_sync_service.load_state(session.workspace).tombstones)
         merged_children = self._merge_directory_children(
             relative_dir=relative_dir,
@@ -262,17 +271,21 @@ class FileService:
             baseline_dir=baseline_dir,
             tombstones=tombstones,
         )
+        projected = {market_skill_workspace.mount(session.workspace, view): f"skills/{view.alias}"
+                     for view in market_skill_workspace.views(session.workspace)} if relative_dir == "skills" else {}
+        merged_children.extend(projected)
+        merged_children.sort(key=lambda item: (not item.is_dir(), projected.get(item, item.name).casefold()))
 
         entries: list[ListEntry] = []
         for child in merged_children[: max(0, limit)]:
-            relative_path = self._relative_path_for_target(session, child)
+            relative_path = projected.get(child) or self._relative_path_for_target(session, child)
             logical_path = workspace_path_service.relative_to_logical_path(relative_path)
             metadata = visible_by_path.get(relative_path)
             source = metadata.category if metadata else ("directory" if child.is_dir() else "workspace")
             entries.append(
                 ListEntry(
                     path=logical_path,
-                    name=child.name,
+                    name=relative_path.rsplit("/", 1)[-1],
                     entry_type="dir" if child.is_dir() else "file",
                     size=None if child.is_dir() else child.stat().st_size,
                     source=source,
@@ -358,6 +371,14 @@ class FileService:
             return str(resolved_target.relative_to(workspace_root)).replace("\\", "/")
         except ValueError:
             pass
+
+        from app.services.market_skill_workspace import market_skill_workspace
+        if resolved_target.is_relative_to(market_skill_workspace.root() / "views"):
+            for view in market_skill_workspace.views(session.workspace):
+                root = market_skill_workspace.mount(session.workspace, view)
+                if resolved_target.is_relative_to(root):
+                    suffix = resolved_target.relative_to(root).as_posix()
+                    return f"skills/{view.alias}" if suffix == "." else f"skills/{view.alias}/{suffix}"
 
         from app.services.shared_skill_service import shared_skill_service
         baseline_root = shared_skill_service.baseline_root(session.workspace)

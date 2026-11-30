@@ -1,10 +1,13 @@
 import io
 import json
+import os
+import shutil
 from zipfile import ZipFile
 
 from fastapi.testclient import TestClient
 
 from app.main import app
+from app.services.market_skill_workspace import market_skill_workspace
 from app.services.session_service import session_service
 from app.services.store import store_service
 from test_host_agent_orchestration import create_platform, initialize_isolated_runtime
@@ -20,8 +23,24 @@ def package(body: str) -> bytes:
     return buffer.getvalue()
 
 
-def test_skill_preview_reads_selected_version_and_installs_same_version(tmp_path):
+def test_skill_preview_reads_selected_version_and_installs_same_version(tmp_path, monkeypatch):
     initialize_isolated_runtime(tmp_path)
+    monkeypatch.setattr(market_skill_workspace, "_require_host", lambda: None)
+    monkeypatch.setattr(market_skill_workspace, "probe", lambda _: None)
+
+    def mount_fixture(slot, lower):
+        merged = slot / "merged"
+        if not merged.exists():
+            shutil.copytree(lower, merged)
+        return merged
+
+    monkeypatch.setattr(market_skill_workspace, "_mount_at", mount_fixture)
+    if os.open not in os.supports_dir_fd:
+        # Windows runs the API contract without a real OverlayFS mount.
+        monkeypatch.setattr(market_skill_workspace, "_slot", lambda workspace_id, view:
+                            market_skill_workspace._workspace_root(workspace_id) / view.alias)
+        open_file = market_skill_workspace._open_file
+        monkeypatch.setattr(market_skill_workspace, "_open_file", lambda path, root: open_file(path, None))
     client = TestClient(app)
     platform = create_platform()
     bound = bind(client, platform, context={"user": {"id": "a:27", "name": "发布用户", "username": "acct27"}})
@@ -53,6 +72,7 @@ def test_skill_preview_reads_selected_version_and_installs_same_version(tmp_path
     assert read_file("../SKILL.md").status_code == 404
     install = client.post(f"{endpoint}/install", params={**old, "scope": "session"}, headers=headers)
     assert install.status_code == 200, install.text
+    assert install.json()["data"]["version"] == "1.0.0"
     session_service._sessions.pop(sid)
     preview_params = {**params, "name": "demo", "source": "upload"}
     preview = client.get("/api/v1/agent/skills/preview", params=preview_params, headers=headers)

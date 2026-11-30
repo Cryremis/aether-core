@@ -123,12 +123,21 @@ class SharedSkillService:
                             os.link(blob, target)
                     if self._inventory(staging)[0] != digest:
                         raise RuntimeError("技能包发布期间发生变化，请重试。")
+                    if os.name != "nt":
+                        # mkdtemp uses 0700. The package directory becomes the
+                        # bind root and must be traversable by the sandbox UID.
+                        staging.chmod(0o755)
                     # 包是不可变版本；容器还会以 readonly 挂载，不能修改共享原件。
-                    try:
-                        staging.rename(destination)
-                    except OSError:
-                        if not destination.is_dir():
-                            raise
+                    for attempt in range(4):
+                        try:
+                            staging.rename(destination)
+                            break
+                        except OSError as exc:
+                            if destination.is_dir():
+                                break
+                            if os.name != "nt" or getattr(exc, "winerror", None) not in {5, 32} or attempt == 3:
+                                raise
+                            time.sleep(0.02 * (attempt + 1))
                 finally:
                     if staging.exists():
                         shutil.rmtree(staging)
@@ -178,6 +187,8 @@ class SharedSkillService:
             source = self.root() / digest
             if not source.is_dir():
                 raise RuntimeError(f"共享技能版本 {digest} 不可用，已拒绝回退复制。")
+            if os.name != "nt" and source.stat().st_mode & 0o055 != 0o055:
+                source.chmod(source.stat().st_mode | 0o055)
             result.extend(["--mount", f"type=bind,src={source.resolve()},dst={settings.sandbox_docker_workspace_mount}/{self._PREFIX}/{digest},readonly"])
         return result
 

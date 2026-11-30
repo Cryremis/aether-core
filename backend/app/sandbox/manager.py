@@ -76,6 +76,11 @@ class SandboxManager:
         if not normalized:
             return workspace.root
 
+        from app.services.market_skill_workspace import market_skill_workspace
+        skill_path = market_skill_workspace.resolve(workspace, normalized)
+        if skill_path is not None:
+            return skill_path
+
         from app.services.shared_skill_service import shared_skill_service
         shared = shared_skill_service.resolve(workspace, normalized)
         if shared is not None:

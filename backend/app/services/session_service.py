@@ -544,6 +544,8 @@ class SessionService:
 
         async def cleanup() -> None:
             await workspace_runtime_service.delete_runtime(workspace_id, reason="workspace_deleted")
+            from app.services.market_skill_workspace import market_skill_workspace
+            await asyncio.to_thread(market_skill_workspace.delete_workspace, workspace_id)
             store_service.mark_workspace_deleted(workspace_id)
             self._remove_workspace_directory(workspace_id)
 

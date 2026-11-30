@@ -144,18 +144,40 @@ class ExtensionStoreService:
             row = conn.execute("SELECT * FROM extension_entries WHERE entry_id=? AND platform_id=?", (entry_id, platform_id)).fetchone()
             if row is None:
                 raise FileNotFoundError("拓展不存在")
-            admin = False
-            if actor.startswith("user:"):
-                user_id = int(actor.split(":", 1)[1])
-                user = conn.execute("SELECT role FROM users WHERE user_id=? AND is_active=1", (user_id,)).fetchone()
-                admin = bool(user and (user["role"] == "system_admin" or conn.execute("SELECT 1 FROM platform_admins WHERE platform_id=? AND user_id=?", (platform_id, user_id)).fetchone()))
+            admin = self._is_admin(conn, platform_id, actor)
             if row["author_key"] != actor and not admin:
                 raise PermissionError("仅创作者或平台管理员可管理")
             if row["revision"] != expected_revision:
                 raise ValueError("REVISION_CONFLICT: 请刷新条目后重试")
+            if row["status"] == "unlisted" and status == "active" and not admin:
+                audit = conn.execute("""SELECT detail_json FROM extension_audit_events
+                    WHERE entry_id=? AND action='manage'
+                    AND json_extract(detail_json,'$.old_status')='active'
+                    AND json_extract(detail_json,'$.status')='unlisted'
+                    ORDER BY event_id DESC LIMIT 1""", (entry_id,)).fetchone()
+                if audit and json.loads(audit["detail_json"]).get("admin_unlist"):
+                    raise PermissionError("该技能由管理员下架，需要管理员恢复。")
             conn.execute("UPDATE extension_entries SET maintenance_policy=?, status=?, revision=revision+1, updated_at=? WHERE entry_id=?", (maintenance_policy or row["maintenance_policy"], status or row["status"], utcnow_iso(), entry_id))
-            conn.execute("INSERT INTO extension_audit_events (entry_id,actor,action,revision,detail_json,created_at) VALUES (?,?,'manage',?,?,?)", (entry_id, actor, row["revision"] + 1, json.dumps({"old_policy": row["maintenance_policy"], "policy": maintenance_policy or row["maintenance_policy"], "old_status": row["status"], "status": status or row["status"]}), utcnow_iso()))
+            if status == "unlisted":
+                conn.execute("UPDATE market_skill_references SET paused=1 WHERE scope='platform' AND entry_id=?", (entry_id,))
+            conn.execute("INSERT INTO extension_audit_events (entry_id,actor,action,revision,detail_json,created_at) VALUES (?,?,'manage',?,?,?)", (entry_id, actor, row["revision"] + 1, json.dumps({"old_policy": row["maintenance_policy"], "policy": maintenance_policy or row["maintenance_policy"], "old_status": row["status"], "status": status or row["status"], "admin_unlist": admin and actor != row["author_key"] and status == "unlisted"}), utcnow_iso()))
             return dict(conn.execute("SELECT * FROM extension_entries WHERE entry_id=?", (entry_id,)).fetchone())
+
+    @staticmethod
+    def _is_admin(conn, platform_id: int, actor: str) -> bool:
+        if not actor.startswith("user:"):
+            return False
+        user_id = int(actor.split(":", 1)[1])
+        user = conn.execute("SELECT role FROM users WHERE user_id=? AND is_active=1", (user_id,)).fetchone()
+        return bool(user and (user["role"] == "system_admin" or conn.execute(
+            "SELECT 1 FROM platform_admins WHERE platform_id=? AND user_id=?", (platform_id, user_id)).fetchone()))
+
+    def managed_entries(self, platform_id: int, actor: str) -> list[dict]:
+        with store_service._connect() as conn:
+            admin = self._is_admin(conn, platform_id, actor)
+            return [dict(row) for row in conn.execute(
+                self._ENTRY_QUERY + " WHERE e.platform_id=? AND (? OR e.author_key=?) ORDER BY e.updated_at DESC",
+                (platform_id, admin, actor))]
 
     def _validate_artifact(self, kind: str, raw_bytes: bytes, filename: str) -> tuple[bytes, dict[str, Any]]:
         if kind == "skill":
@@ -206,20 +228,20 @@ class ExtensionStoreService:
         item = self.inspect(entry_id, platform_id, version)
         artifact = Path(item["artifact_path"])
         if item["kind"] == "skill":
-            raw = artifact.read_bytes()
+            from app.services.market_skill_workspace import market_skill_workspace
+            workspace = session.workspace if session is not None else None
+            actor = market_skill_workspace.principal(identity or {})
             if scope == "user":
-                capability_service.install_skill(raw_bytes=raw, filename=artifact.name, **(identity or {}))
-            elif scope == "session" and session is not None:
-                from app.services.skill_service import skill_service
-                skill_service.install_skill_upload(session, filename=artifact.name, raw_bytes=raw, isolated=True)
-            elif scope == "platform" and platform_key:
-                target = settings.platform_baselines_root / platform_key / "skills"
-                target.mkdir(parents=True, exist_ok=True)
-                from app.services.skill_service import skill_service
-                if artifact.suffix.lower() == ".zip": skill_service._install_skill_zip(target, raw)
-                else: skill_service._install_single_skill_file(target, artifact.name, raw)
+                owner = actor
+            elif scope == "session" and workspace is not None:
+                owner = workspace.workspace_id
+            elif scope == "platform" and platform_key and platform_id is not None:
+                owner = str(platform_id)
             else:
+                owner = None
+            if owner is None:
                 raise ValueError("安装作用域参数不完整")
+            return market_skill_workspace.install(item, scope=scope, owner=owner, workspace=workspace, actor=actor)
         else:
             config = json.loads(artifact.read_text(encoding="utf-8"))
             if "mcpServers" in config:

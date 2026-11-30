@@ -391,6 +391,9 @@ class AgentEngine:
     ) -> AsyncGenerator:
         started = time.perf_counter()
         run_id = run_id or f"run_{uuid.uuid4().hex}"
+        from app.services.market_skill_workspace import market_skill_workspace
+        workspace = session.workspace
+        skill_lease = market_skill_workspace.acquire_run(workspace)
         try:
             if (
                 message.strip().lower() == "/compact"
@@ -415,6 +418,9 @@ class AgentEngine:
             yield make_event(session, "result", subtype="error_runtime_limit", is_error=True, stop_reason="runtime_limit")
             yield make_event(session, "completed", subtype="error_runtime_limit", stop_reason="runtime_limit", elapsed_ms=int((time.perf_counter() - started) * 1000))
             session.finish_run(run_id)
+        finally:
+            if skill_lease:
+                market_skill_workspace.release_run(workspace)
 
     def _recover_interrupted_tool_calls(self, session: AgentSession) -> None:
         from app.services.context.history_store import history_store

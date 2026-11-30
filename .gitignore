@@ -21,6 +21,7 @@ docs/
 !/docs/context-runtime-audit.md
 !/docs/context-compaction.md
 !/docs/infrastructure-recovery.md
+!/docs/market-skill-workspaces.md
 .DS_Store
 Thumbs.db
 storage/sessions/

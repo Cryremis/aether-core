@@ -159,6 +159,13 @@ class WorkspaceSyncService:
     ) -> WorkspaceState:
         checkpoint = self._checkpoint(workspace, container_name)
         diff = await self._list_container_diff(docker_binary=docker_binary, container_name=container_name)
+        # Docker diff can include the mount target. These files already persist
+        # through OverlayFS, so they must never enter the legacy delta archive.
+        from app.services.market_skill_workspace import market_skill_workspace
+        aliases = market_skill_workspace.container_aliases(workspace.workspace_id, container_name)
+        if aliases:
+            diff = [(kind, path) for kind, path in diff
+                    if not (path.startswith("skills/") and path.split("/", 2)[1] in aliases)]
         changed = sorted({path for kind, path in diff if kind in {"A", "C"} and self._is_synced_relative_path(path)})
         deleted = {path for kind, path in diff if kind == "D" and self._is_synced_relative_path(path)}
         entries = await self._inspect_container_paths(docker_binary, container_name, changed) if changed else {}

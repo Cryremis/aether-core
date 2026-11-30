@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import time
 from collections import defaultdict
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -19,6 +20,7 @@ from app.services.platform_runtime_image_service import platform_runtime_image_s
 from app.services.platform_sandbox_proxy_service import EffectiveSandboxProxyConfig, platform_sandbox_proxy_service
 from app.services.workspace_sync_service import workspace_sync_service
 from app.services.shared_skill_service import shared_skill_service
+from app.services.market_skill_workspace import SkillView, market_skill_workspace
 from app.services.session_types import AgentSession
 from app.services.store import store_service, utcnow_iso
 from app.services.lifecycle_service import lifecycle_service
@@ -364,6 +366,7 @@ class WorkspaceRuntimeService:
                     with lifecycle_service.operation("runtime_gc"):
                         await self.collect_expired_runtimes()
                         await asyncio.to_thread(shared_skill_service.collect_garbage)
+                        await asyncio.to_thread(market_skill_workspace.collect_garbage)
             except Exception:
                 pass
             await asyncio.sleep(max(30, settings.sandbox_runtime_gc_interval_seconds))
@@ -397,6 +400,8 @@ class WorkspaceRuntimeService:
         # 仅致命原因(过期/不可用)才允许打断执行中的命令。
         if recreate_reason == "runtime_config_changed" and self._active_commands.get(workspace.workspace_id, 0) > 1:
             raise RuntimeBusyError(workspace.workspace_id, "共享资源版本已变化，等待当前命令完成后重试。", current)
+        if recreate_reason == "market_skill_mounts_changed" and self._running_commands.get(workspace.workspace_id, 0):
+            raise RuntimeBusyError(workspace.workspace_id, "技能目录已变化，等待当前命令完成后重试。", current)
 
         if current.get("status") == "executing" and recreate_reason in {
             "runtime_config_changed",
@@ -444,6 +449,13 @@ class WorkspaceRuntimeService:
         async with lock:
             return await self._ensure_runtime_locked(workspace)
 
+    @asynccontextmanager
+    async def skill_edit_lock(self, workspace: SandboxWorkspace):
+        async with self._locks[workspace.workspace_id]:
+            if self._running_commands.get(workspace.workspace_id, 0):
+                raise RuntimeError("请等待工作区命令结束后再保存个人技能。")
+            yield
+
     async def _create_runtime_locked(self, workspace: SandboxWorkspace, *, generation: int) -> dict[str, Any]:
         docker_binary = self._require_docker_binary()
         conversation = store_service.get_conversation_by_session(workspace.owner_session_id) or {}
@@ -454,6 +466,9 @@ class WorkspaceRuntimeService:
         max_expires_at = self._to_iso(self._now() + timedelta(seconds=settings.sandbox_runtime_max_age_seconds))
         idle_expires_at = self._to_iso(self._now() + timedelta(seconds=settings.sandbox_runtime_idle_ttl_seconds))
         container_name = self._build_container_name(workspace.workspace_id, generation)
+        skill_views = market_skill_workspace.views(workspace)
+        run_args = self._build_run_args(workspace, container_name, runtime_image, proxy_config, skill_views=skill_views)
+        metadata = {"runtime_spec": self._build_runtime_spec(runtime_image, workspace, skill_views=skill_views)}
         runtime = store_service.upsert_workspace_runtime(
             workspace_id=workspace.workspace_id,
             owner_session_id=workspace.owner_session_id,
@@ -478,11 +493,11 @@ class WorkspaceRuntimeService:
             restart_count=0,
             workspace_root=str(workspace.root),
             home_root=str(workspace.home_dir),
-            metadata=self._build_runtime_metadata(runtime_image, workspace),
+            metadata=metadata,
         )
         process = await asyncio.create_subprocess_exec(
             docker_binary,
-            *self._build_run_args(workspace, container_name, runtime_image, proxy_config),
+            *run_args,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             **self._subprocess_kwargs(),
@@ -552,9 +567,11 @@ class WorkspaceRuntimeService:
             restart_count=0,
             workspace_root=str(workspace.root),
             home_root=str(workspace.home_dir),
-            metadata=self._build_runtime_metadata(runtime_image, workspace),
+            metadata=metadata,
         )
         try:
+            if skill_views:
+                await self._verify_market_skill_mounts(docker_binary, container_name, skill_views)
             await workspace_sync_service.hydrate_container(
                 docker_binary=docker_binary,
                 container_name=container_name,
@@ -622,6 +639,12 @@ class WorkspaceRuntimeService:
                     **self._subprocess_kwargs(),
                 )
                 await process.communicate()
+                if process.returncode == 0:
+                    await asyncio.to_thread(market_skill_workspace.unmount_workspace, workspace_id)
+                elif (record.get("metadata", {}).get("runtime_spec") or {}).get("market_skill_views"):
+                    if await self._inspect_container_state(container_name) is not None:
+                        raise RuntimeBusyError(workspace_id, "旧技能挂载尚未释放，请等待容器退出。", record)
+                    await asyncio.to_thread(market_skill_workspace.unmount_workspace, workspace_id)
         destroyed_at = utcnow_iso()
         status = "expired" if reason.endswith("_expired") else "collected"
         return store_service.upsert_workspace_runtime(
@@ -694,6 +717,8 @@ class WorkspaceRuntimeService:
         container_name: str,
         image: str,
         proxy_config: EffectiveSandboxProxyConfig | None = None,
+        *,
+        skill_views: list[SkillView] | None = None,
     ) -> list[str]:
         args = [
             "run",
@@ -768,6 +793,10 @@ class WorkspaceRuntimeService:
                 if dns_server.strip():
                     args.extend(["--dns", dns_server.strip()])
         args.extend(shared_skill_service.mounts(workspace))
+        for view in market_skill_workspace.views(workspace) if skill_views is None else skill_views:
+            mounted = market_skill_workspace.mount(workspace, view)
+            mode = ",readonly" if view.scope == "platform" else ""
+            args.extend(["--mount", f"type=bind,src={mounted},dst={view.logical}{mode}"])
         for source, destination in ((workspace.home_dir, settings.sandbox_docker_home_dir),
                                     (workspace.cache_dir, settings.sandbox_docker_cache_dir),
                                     (workspace.logs_dir, settings.sandbox_docker_logs_dir)):
@@ -781,6 +810,22 @@ class WorkspaceRuntimeService:
             ]
         )
         return args
+
+    async def _verify_market_skill_mounts(self, docker_binary: str, container_name: str, views: list[SkillView]) -> None:
+        # A Docker daemon in a different mount namespace may see the empty mountpoint
+        # instead of the mounted overlay. Reject it before any command can run.
+        script = (
+            "import sys; "
+            "mounts={a.split()[4]:b.split()[0] for a,b in "
+            "(line.split(' - ',1) for line in open('/proc/self/mountinfo'))}; "
+            "sys.exit(0 if all(mounts.get(path)=='overlay' for path in sys.argv[1:]) else 1)"
+        )
+        process = await asyncio.create_subprocess_exec(
+            docker_binary, "exec", container_name, "python3", "-c", script, *(view.logical for view in views),
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        )
+        if await asyncio.wait_for(process.wait(), timeout=15) != 0:
+            raise RuntimeError("Docker 无法看到宿主共享技能挂载，请检查挂载命名空间。")
 
     def _build_exec_args(
         self,
@@ -917,8 +962,9 @@ class WorkspaceRuntimeService:
             "runtime_spec": self._build_runtime_spec(image, workspace),
         }
 
-    def _build_runtime_spec(self, image: str | None = None, workspace: SandboxWorkspace | None = None) -> dict[str, Any]:
-        return {
+    def _build_runtime_spec(self, image: str | None = None, workspace: SandboxWorkspace | None = None,
+                            *, skill_views: list[SkillView] | None = None) -> dict[str, Any]:
+        spec = {
             "image": image or settings.sandbox_docker_image,
             "network_mode": self._runtime_network_mode(),
             "dns_servers": self._runtime_dns_servers(),
@@ -933,6 +979,11 @@ class WorkspaceRuntimeService:
             "baseline_mode": "image" if workspace and workspace.baseline_root is not None else "direct",
             "baseline_root": str(workspace.baseline_root.resolve()) if workspace and workspace.baseline_root is not None else "",
         }
+        views = market_skill_workspace.views(workspace) if skill_views is None and workspace is not None else skill_views
+        if views:
+            spec["market_skill_views"] = {view.alias: [view.package_id, view.scope,
+                market_skill_workspace.generation(workspace.workspace_id, view)] for view in views}
+        return spec
 
     def _sandbox_uid(self) -> int:
         configured = settings.sandbox_docker_user.strip()
@@ -977,6 +1028,8 @@ class WorkspaceRuntimeService:
             self._resolve_runtime_image({"platform_id": runtime.get("platform_id")}, workspace),
             workspace,
         )
+        if current_spec and current_spec.get("market_skill_views") != desired_spec.get("market_skill_views"):
+            return "market_skill_mounts_changed"
         if not current_spec:
             return "runtime_spec_missing"
         if current_spec != desired_spec:

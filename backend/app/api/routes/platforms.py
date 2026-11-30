@@ -25,6 +25,7 @@ from app.services.platform_runtime_image_service import platform_runtime_image_s
 from app.services.conversation_service import conversation_service
 from app.services.platform_integration_service import platform_integration_service
 from app.services.platform_baseline_service import platform_baseline_service
+from app.services.market_skill_workspace import market_skill_workspace
 from app.services.store import store_service
 
 router = APIRouter(prefix="/api/v1/platforms", tags=["platforms"])
@@ -342,6 +343,30 @@ def get_platform_baseline(
     platform = _get_managed_platform(platform_id, auth)
     summary = platform_baseline_service.list_summary(platform["platform_key"])
     return ApiResponse(message="平台基线环境", data=summary.model_dump(mode="json"))
+
+
+@router.get("/{platform_id}/baseline/preset-skills")
+def get_preset_skills(platform_id: int, auth: AuthContext = Depends(require_admin)) -> ApiResponse:
+    _get_managed_platform(platform_id, auth)
+    rows = market_skill_workspace.installations("platform", str(platform_id), include_paused=True)
+    sizes = {}
+    entries = []
+    for row in rows:
+        size = market_skill_workspace.package_size(row["package_id"])
+        sizes[row["package_id"]] = size
+        entries.append({key: row[key] for key in ("entry_id", "name", "version", "current_version", "status", "paused")}
+                       | {"size": size})
+    return ApiResponse(message="平台预置技能", data={
+        "entries": entries, "total_size": sum(sizes.values()),
+    })
+
+
+@router.delete("/{platform_id}/baseline/preset-skills/{entry_id}")
+def remove_preset_skill(platform_id: int, entry_id: str, auth: AuthContext = Depends(require_admin)) -> ApiResponse:
+    _get_managed_platform(platform_id, auth)
+    if not market_skill_workspace.remove("platform", str(platform_id), entry_id, actor=f"user:{auth.user.user_id}"):
+        raise HTTPException(status_code=404, detail="平台预置技能不存在")
+    return ApiResponse(message="已移除平台预置技能")
 
 
 @router.get("/{platform_id}/baseline/files/content")

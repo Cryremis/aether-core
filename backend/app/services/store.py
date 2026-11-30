@@ -606,6 +606,13 @@ class StoreService:
                     ) WHERE rank=1""")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_extensions_platform ON extension_entries(platform_id, status)")
             conn.execute("CREATE TABLE IF NOT EXISTS extension_audit_events (event_id INTEGER PRIMARY KEY, entry_id TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, revision INTEGER NOT NULL, detail_json TEXT NOT NULL, created_at TEXT NOT NULL)")
+            conn.execute("""CREATE TABLE IF NOT EXISTS market_skill_references (
+                scope TEXT NOT NULL, owner TEXT NOT NULL, entry_id TEXT NOT NULL,
+                version TEXT NOT NULL, package_id TEXT NOT NULL, skills_json TEXT NOT NULL,
+                paused INTEGER NOT NULL DEFAULT 0,
+                customized INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(scope, owner, entry_id)
+            )""")
             self._ensure_column(conn, "conversations", "visibility", "TEXT NOT NULL DEFAULT 'normal'")
             self._ensure_column(conn, "conversations", "workspace_id", "TEXT")
             self._ensure_column(conn, "conversations", "archived_at", "TEXT")

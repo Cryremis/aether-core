@@ -13,6 +13,7 @@ from app.core.config import settings
 from app.sandbox.manager import sandbox_manager
 from app.services.shared_skill_service import shared_skill_service
 from app.services.platform_runtime_image_service import platform_runtime_image_service
+from app.services.store import store_service
 from app.services.workspace_runtime_service import WorkspaceRuntimeService
 from app.services.workspace_sync_service import WorkspaceSyncService
 
@@ -22,6 +23,8 @@ def test_real_container_shared_assets_delta_and_recreation(tmp_path, monkeypatch
     monkeypatch.setattr(settings, "storage_root", tmp_path / "storage")
     monkeypatch.setattr(settings, "sandbox_allow_network", False)
     monkeypatch.setattr(settings, "sandbox_docker_read_only_rootfs", False)
+    monkeypatch.setattr(store_service, "_db_path", tmp_path / "test.db")
+    store_service.initialize()
     workspace = sandbox_manager.ensure_workspace("ws_docker_test", "sess_docker_test")
     source = tmp_path / "skill"
     source.mkdir()
