@@ -85,6 +85,39 @@ def test_host_conversation_lifecycle_supports_hidden_creation_and_soft_delete(tm
     assert store_service.get_conversation(conversation_id)["deleted_at"] is not None
 
 
+def test_host_event_requests_signal_expired_cursor_and_keep_the_run_result(tmp_path, monkeypatch):
+    initialize_isolated_runtime(tmp_path)
+    monkeypatch.setattr(settings, "agent_run_event_retention_seconds", 86400)
+    platform = create_platform()
+    conversation = store_service.create_conversation(
+        session_id="expired_replay", title="Replay", host_name="Host",
+        platform_id=platform["platform_id"], external_user_id="test",
+    )
+    run_id = "expired_run"
+    store_service.create_agent_run(
+        run_id=run_id, session_id=conversation["session_id"], conversation_id=conversation["conversation_id"],
+    )
+    store_service.append_agent_run_event(run_id=run_id, event_type="result", payload={}, result="saved result")
+    store_service.append_agent_run_event(
+        run_id=run_id, event_type="completed", payload={}, status="completed", finalize_replay=True,
+    )
+    with store_service._connect() as conn:
+        conn.execute("UPDATE agent_runs SET replay_expires_at = ? WHERE run_id = ?", ("2000-01-01", run_id))
+    assert store_service.prune_expired_agent_run_events() == 2
+
+    client = TestClient(app)
+    headers = {"X-Aether-Platform-Secret": platform["host_secret"]}
+    path = f"/api/v1/host/runs/{run_id}"
+    for endpoint in ("events", "events/stream"):
+        response = client.get(f"{path}/{endpoint}?after_seq=1", headers=headers)
+        assert response.status_code == 410
+        assert response.json()["detail"] == {
+            "code": "RUN_REPLAY_EXPIRED", "run_id": run_id, "pruned_through_seq": 2,
+        }
+    assert client.get(f"{path}/events?after_seq=2", headers=headers).json()["data"]["items"] == []
+    assert client.get(path, headers=headers).json()["data"]["result"] == "saved result"
+
+
 def test_run_events_are_persisted_and_replayable_after_live_state_is_gone(tmp_path):
     initialize_isolated_runtime(tmp_path)
     store_service.create_agent_run(

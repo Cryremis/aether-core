@@ -27,7 +27,7 @@ from app.services.session_service import session_service
 from app.services.session_inspection import inspect_context, inspect_tools
 from app.services.session_types import AgentSession
 from app.services.durable_io import durable_io
-from app.services.store import store_service
+from app.services.store import RunReplayExpired, store_service
 from app.services.tool_catalog_service import (
     ToolCatalogConflictError,
     ToolCatalogValidationError,
@@ -299,7 +299,12 @@ async def send_host_message(
     run_id = str(result["run_id"])
 
     async def event_stream():
-        queue = await agent_run_service.subscribe(run_id)
+        try:
+            queue = await agent_run_service.subscribe(run_id)
+        except RunReplayExpired as exc:
+            yield _sse(AgentEvent(type="replay_expired", session_id=str(result["session_id"]), run_id=run_id,
+                                  payload=exc.detail()))
+            return
         try:
             while True:
                 event = await queue.get()
@@ -336,6 +341,7 @@ def list_host_assistant_messages(
     include_subagents: bool = True,
     run_status: str | None = Query(default=None),
     platform: dict = Depends(require_platform_secret),
+    run_id: str | None = None,
 ) -> ApiResponse:
     statuses = {item.strip() for item in (run_status or "").split(",") if item.strip()} or None
     try:
@@ -345,6 +351,7 @@ def list_host_assistant_messages(
             limit=limit,
             include_subagents=include_subagents,
             run_statuses=statuses,
+            run_id=run_id,
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail="会话不存在") from exc
@@ -377,6 +384,8 @@ def list_host_run_events(
             after_seq=after_seq,
             limit=limit,
         )
+    except RunReplayExpired as exc:
+        raise HTTPException(status_code=410, detail=exc.detail()) from exc
     except LookupError as exc:
         raise HTTPException(status_code=404, detail="运行不存在") from exc
     return ApiResponse(message="运行事件", data={"items": items, "next_cursor": items[-1]["seq"] if items else None})
@@ -393,6 +402,9 @@ async def stream_host_run_events(
     except LookupError as exc:
         raise HTTPException(status_code=404, detail="运行不存在") from exc
 
+    pruned_through = int(run.get("pruned_through_seq") or 0)
+    if after_seq < pruned_through:
+        raise HTTPException(status_code=410, detail=RunReplayExpired(run_id, pruned_through).detail())
     try:
         queue, live = await agent_run_service.subscribe_from(run_id, after_seq)
     except RuntimeError as exc:
@@ -457,6 +469,9 @@ async def stream_host_run_events(
                 if event.type == "completed":
                     yield _stream_end(last_seq, "completed")
                     return
+        except RunReplayExpired as exc:
+            yield _sse(AgentEvent(type="replay_expired", session_id=str(run["session_id"]), run_id=run_id,
+                                  payload=exc.detail()))
         finally:
             await agent_run_service.unsubscribe(run_id, queue)
 

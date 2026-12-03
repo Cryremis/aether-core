@@ -1,4 +1,4 @@
-import { consumeResumableRun, RunStreamHttpError, RunStreamInterruptedError } from "./sse";
+import { consumeResumableRun, RunReplayExpiredError, RunStreamHttpError, RunStreamInterruptedError } from "./sse";
 
 export class ServiceRestartingError extends Error {}
 export class SessionRunConflictError extends Error {}
@@ -1452,6 +1452,7 @@ export async function streamRunEvents(
     if (error instanceof Error && error.name === "AbortError") {
       throw error;
     }
+    if (error instanceof RunReplayExpiredError) throw error;
     const detail = error instanceof Error && error.message ? error.message : "unknown error";
     throw new Error(`恢复运行订阅失败: ${detail}`);
   }
@@ -1461,6 +1462,7 @@ async function resumeRunBody(sessionId: string, runId: string, cursor: number, s
   const response = await apiFetch(`/agent/${encodeURIComponent(sessionId)}/runs/${encodeURIComponent(runId)}/events?after_seq=${cursor}`, { signal });
   if (!response.ok || !response.body) {
     await response.body?.cancel();
+    if (response.status === 410) throw new RunReplayExpiredError();
     throw new RunStreamHttpError(response.status);
   }
   return response.body;
@@ -2164,7 +2166,8 @@ async function streamSse(
       { sessionId, signal: abortSignal, allowInitialSequenceOffset: options?.allowInitialSequenceOffset,
         onTransportStatus: (state) => onEvent({ type: "transport_status", payload: { state } }) });
   } catch (error) {
-    if (error instanceof ServiceRestartingError || error instanceof SessionRunConflictError || error instanceof RunStreamInterruptedError) throw error;
+    if (error instanceof ServiceRestartingError || error instanceof SessionRunConflictError
+        || error instanceof RunStreamInterruptedError || error instanceof RunReplayExpiredError) throw error;
     if (error instanceof Error && error.name === "AbortError") {
       throw error;
     }

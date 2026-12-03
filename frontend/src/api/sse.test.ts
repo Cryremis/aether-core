@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { SseDecoder, consumeEventStream, consumeResumableRun, RunStreamHttpError } from "./sse";
+import { SseDecoder, consumeEventStream, consumeResumableRun, RunReplayExpiredError, RunStreamHttpError } from "./sse";
 
 describe("SSE framing", () => {
   it("preserves multi-line JSON through every character boundary", () => {
@@ -171,4 +171,19 @@ describe("durable run replay", () => {
     await expect(consumeResumableRun(eventBody([{ run_id: "run", seq: 1 }]), async () => { throw new Error("unexpected resume"); },
       () => { throw new Error("reducer failed"); }, { retryDelayMs: 0 })).rejects.toThrow("reducer failed");
   });
+});
+
+it("stops resuming when the cursor expires through HTTP or SSE", async () => {
+  const expiredHttp = vi.fn().mockRejectedValue(new RunReplayExpiredError());
+  const onEvent = vi.fn();
+  await expect(consumeResumableRun(undefined, expiredHttp, onEvent, { runId: "run" }))
+    .rejects.toBeInstanceOf(RunReplayExpiredError);
+  expect(expiredHttp).toHaveBeenCalledTimes(1);
+
+  const resume = vi.fn();
+  const body = eventBody([{ type: "replay_expired", run_id: "run", payload: { code: "RUN_REPLAY_EXPIRED" } }]);
+  await expect(consumeResumableRun(body, resume, onEvent, { runId: "run" }))
+    .rejects.toBeInstanceOf(RunReplayExpiredError);
+  expect(resume).not.toHaveBeenCalled();
+  expect(onEvent).not.toHaveBeenCalled();
 });

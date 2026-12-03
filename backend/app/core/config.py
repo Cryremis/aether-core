@@ -62,6 +62,7 @@ class Settings(BaseSettings):
     agent_model_retry_window_seconds: int = Field(default=120, ge=1, le=1800)
     agent_waiting_input_timeout_seconds: int = Field(default=1800, ge=1)
     agent_waiting_input_sweep_interval_seconds: int = Field(default=60, ge=1)
+    agent_run_event_retention_seconds: int = Field(default=86400, ge=0, le=315360000)
     host_tool_timeout_seconds: int = 120
     tool_timeout_max_seconds: int = Field(default=1800, ge=1)
 

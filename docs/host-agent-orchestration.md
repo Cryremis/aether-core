@@ -160,6 +160,17 @@ GET /api/v1/host/runs/{run_id}/events/stream?after_seq=42
 `event: heartbeat`，结束使用 `event: stream_end`。订阅队列有界，慢消费者溢出时会被
 主动断开，客户端应基于已收到的最大 `seq` 指数退避重连。
 
+已确认结果持久化的终态 run 默认保留 24 小时的流式回放，由后台分批清理。
+可通过后端环境变量设置保留秒数（`AGENT_RUN_EVENT_RETENTION_SECONDS`，默认 86400，设为 0 可暂停自动清理）。
+清理只处理已有到期时间的 run。
+
+如果 `after_seq` 早于已清理的边界，事件查询和 SSE 续传返回 HTTP 410，
+响应的 `detail.code` 为 `RUN_REPLAY_EXPIRED`，并附带 `run_id` 和 `pruned_through_seq`。
+如果响应已经开始发送，服务端发送 `replay_expired` 并结束流。
+宿主应停止使用旧游标，查询 `GET /api/v1/host/runs/{run_id}` 取运行结果，
+也可用 `GET /api/v1/host/conversations/{conversation_id}/assistant-messages?run_id={run_id}`
+读取该次运行在会话中可见的回复。
+
 ### 5.3 最近 AI 回复
 
 会话详情和历史接口不能只暴露最终回复。宿主和主 agent 都可以按需读取最近 N 条 AI 回复，并得到每条回复对应的运行状态：

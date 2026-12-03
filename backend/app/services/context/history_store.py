@@ -4,8 +4,10 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import sqlite3
 import threading
 from collections import OrderedDict
+from contextlib import nullcontext
 from typing import Any
 
 from app.services.sqlite_resilience import retry_sqlite
@@ -402,7 +404,7 @@ class HistoryStore:
             return self._decode(row["payload"]) if row and row["status"] == "completed" and row["payload"] else None
 
     @retry_sqlite
-    def _streamed_attempt_response(self, run_id: str, attempt_id: str) -> dict:
+    def _streamed_attempt_response(self, run_id: str, attempt_id: str, *, connection: sqlite3.Connection | None = None) -> dict:
         """Recover an unfinished response from the already durable event journal.
 
         Streaming writes each fragment once. A complete response snapshot is
@@ -410,7 +412,7 @@ class HistoryStore:
         """
         content, reasoning = [], []
         calls: dict[str, dict] = {}
-        with store_service._connect(independent=True) as conn:
+        with (nullcontext(connection) if connection is not None else store_service._connect(independent=True)) as conn:
             rows = conn.execute(
                 "SELECT type,payload_json FROM run_events WHERE run_id=? "
                 "AND type IN ('content_delta','reasoning_delta','tool_call_delta') "
@@ -439,6 +441,26 @@ class HistoryStore:
                 "arguments": "".join(call["parts"])} for key, call in calls.items()}
         return result
 
+    def checkpoint_run_attempts(self, conn: sqlite3.Connection, session_id: str, run_id: str) -> None:
+        """Save remaining recovery data before the run can lose its raw events."""
+        rows = conn.execute("""
+            SELECT attempt_id, response FROM context_attempts
+            WHERE session_id = ? AND committed = 0
+              AND status NOT IN ('completed', 'invalid', 'interrupted')
+              AND json_extract(manifest, '$.run_id') = ?
+              AND COALESCE(json_extract(manifest, '$.purpose'), 'conversation') = 'conversation'
+        """, (session_id, run_id)).fetchall()
+        for row in rows:
+            attempt_id = row["attempt_id"]
+            response = self._decode(row["response"])
+            if not isinstance(response, dict):
+                raise ValueError("Invalid saved model attempt response")
+            response.update(self._streamed_attempt_response(run_id, attempt_id, connection=conn))
+            conn.execute("""
+                UPDATE context_attempts SET response = ?, status = 'interrupted'
+                WHERE session_id = ? AND attempt_id = ?
+            """, (self._encode(response), session_id, attempt_id))
+
     @retry_sqlite
     def _uncommitted_attempts(self, session_id):
         with store_service._connect() as conn:
@@ -461,7 +483,7 @@ class HistoryStore:
             if run and run.get("status") in store_service.ACTIVE_AGENT_RUN_STATUSES and manifest.get("run_id") != include_run_id:
                 continue
             response = self._decode(row["response"])
-            if row["status"] != "completed":
+            if row["status"] not in {"completed", "interrupted"}:
                 response.update(self._streamed_attempt_response(str(manifest.get("run_id") or ""), row["attempt_id"]))
             if not (response.get("content") or response.get("reasoning_content") or response.get("provider_payload") or response.get("tool_calls")):
                 continue

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import secrets
 import sqlite3
@@ -11,6 +12,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterator
 
+from cryptography.fernet import InvalidToken
+
 from app.core.config import settings
 from app.services.password_service import password_service
 from app.services.sqlite_resilience import ThreadConnection, current_operation, note_commit, retry_sqlite
@@ -18,6 +21,34 @@ from app.services.sqlite_resilience import ThreadConnection, current_operation, 
 
 def utcnow_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+logger = logging.getLogger(__name__)
+
+
+def _checkpoint_run_replay(conn: sqlite3.Connection, session_id: str, run_id: str, now: str) -> str | None:
+    if not (seconds := settings.agent_run_event_retention_seconds):
+        return None
+
+    from app.services.context.history_store import history_store
+
+    try:
+        history_store.checkpoint_run_attempts(conn, session_id, run_id)
+    except (InvalidToken, ValueError, KeyError, TypeError):
+        # 无法确认恢复数据已保存时，仍可结束运行，原始事件继续保留。
+        logger.exception("Could not checkpoint events for run %s", run_id)
+        return None
+    return (datetime.fromisoformat(now) + timedelta(seconds=seconds)).isoformat()
+
+
+class RunReplayExpired(Exception):
+    def __init__(self, run_id: str, pruned_through_seq: int) -> None:
+        self.run_id = run_id
+        self.pruned_through_seq = pruned_through_seq
+        super().__init__("Run replay cursor has expired")
+
+    def detail(self) -> dict[str, str | int]:
+        return {"code": "RUN_REPLAY_EXPIRED", "run_id": self.run_id, "pruned_through_seq": self.pruned_through_seq}
 
 
 @dataclass
@@ -396,6 +427,8 @@ class StoreService:
                     result_json TEXT,
                     error_json TEXT,
                     event_cursor INTEGER NOT NULL DEFAULT 0,
+                    replay_expires_at TEXT,
+                    pruned_through_seq INTEGER NOT NULL DEFAULT 0,
                     idempotency_key TEXT,
                     trace_id TEXT,
                     created_at TEXT NOT NULL,
@@ -641,6 +674,13 @@ class StoreService:
             self._ensure_column(conn, "subagents", "destroyed_by", "TEXT")
             self._ensure_column(conn, "subagents", "destroy_reason", "TEXT")
             self._migrate_subagent_conversation_ownership(conn)
+            self._ensure_column(conn, "agent_runs", "replay_expires_at", "TEXT")
+            self._ensure_column(conn, "agent_runs", "pruned_through_seq", "INTEGER NOT NULL DEFAULT 0")
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_agent_runs_replay_expiry
+                ON agent_runs(replay_expires_at, run_id)
+                WHERE replay_expires_at IS NOT NULL AND pruned_through_seq < event_cursor
+            """)
             self._ensure_column(conn, "users", "last_login_at", "TEXT")
             self._ensure_column(conn, "platform_admins", "assigned_by", "INTEGER")
             self._ensure_column(conn, "platform_admins", "is_primary", "INTEGER NOT NULL DEFAULT 0")
@@ -2504,7 +2544,7 @@ class StoreService:
             conn.execute("BEGIN IMMEDIATE")
             rows = conn.execute(
                 f"""
-                SELECT run_id, event_cursor
+                SELECT run_id, session_id, event_cursor
                 FROM agent_runs
                 WHERE status IN ({placeholders})
                 ORDER BY created_at ASC
@@ -2538,6 +2578,9 @@ class StoreService:
                 )
                 if update_result.rowcount == 0:
                     continue
+                if expires_at := _checkpoint_run_replay(conn, row["session_id"], row["run_id"], now):
+                    conn.execute("UPDATE agent_runs SET replay_expires_at = ? WHERE run_id = ?",
+                                 (expires_at, row["run_id"]))
                 conn.execute(
                     """
                     UPDATE subagents
@@ -2842,7 +2885,8 @@ class StoreService:
         status: str | None = None,
         result: Any | None = None,
         error: Any | None = None,
-    ) -> int:
+        finalize_replay: bool = False,
+    ) -> int | None:
         operation = current_operation()
         pending = operation.memo if operation is not None else {}
         if operation is not None and not operation.uncertain_commit:
@@ -2855,7 +2899,7 @@ class StoreService:
         with self._connect(independent=True) as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT event_cursor FROM agent_runs WHERE run_id = ?",
+                "SELECT session_id, event_cursor, replay_expires_at, pruned_through_seq FROM agent_runs WHERE run_id = ?",
                 (run_id,),
             ).fetchone()
             if row is None:
@@ -2869,6 +2913,9 @@ class StoreService:
                 if tuple(existing) != (event_type, payload_json, visibility, now):
                     raise RuntimeError("Run event retry conflicts with a committed event")
                 return seq
+            # 结果已确认落盘的 run 不再接受迟到帧。子代理结果先走各自的持久化路径。
+            if row["replay_expires_at"] is not None or row["pruned_through_seq"]:
+                return None
             if int(row["event_cursor"]) != seq - 1:
                 raise RuntimeError("Run event cursor changed during retry")
             conn.execute(
@@ -2892,8 +2939,10 @@ class StoreService:
                 updates["result_json"] = result_json
             if error is not None:
                 updates["error_json"] = error_json
-            if status in {"completed", "failed", "cancelled", "timed_out"}:
+            if status in self.TERMINAL_AGENT_RUN_STATUSES:
                 updates["finished_at"] = now
+                if finalize_replay:
+                    updates["replay_expires_at"] = _checkpoint_run_replay(conn, row["session_id"], run_id, now)
             set_sql = ", ".join(f"{key} = ?" for key in updates)
             conn.execute(
                 f"UPDATE agent_runs SET {set_sql} WHERE run_id = ?",
@@ -2902,14 +2951,67 @@ class StoreService:
         return seq
 
     @retry_sqlite
+    def schedule_agent_run_event_expiry(self, run_id: str) -> None:
+        """Called after a terminal transition whose session state was saved separately."""
+        if not settings.agent_run_event_retention_seconds:
+            return
+        with self._connect(independent=True) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            run = conn.execute("""
+                SELECT session_id FROM agent_runs
+                WHERE run_id = ? AND replay_expires_at IS NULL
+                  AND status IN ('completed', 'failed', 'cancelled', 'timed_out')
+            """, (run_id,)).fetchone()
+            if run is not None and (expires_at := _checkpoint_run_replay(conn, run["session_id"], run_id, utcnow_iso())):
+                conn.execute("UPDATE agent_runs SET replay_expires_at = ? WHERE run_id = ?", (expires_at, run_id))
+
+    @retry_sqlite
+    def prune_expired_agent_run_events(self, *, limit: int = 2000) -> int:
+        if not settings.agent_run_event_retention_seconds:
+            return 0
+        now = utcnow_iso()
+        with self._connect(independent=True) as conn:
+            # 每次只删除一个 run 的连续前缀，游标和删除在同一事务内提交。
+            conn.execute("BEGIN IMMEDIATE")
+            run = conn.execute("""
+                SELECT run_id, event_cursor, pruned_through_seq FROM agent_runs
+                WHERE replay_expires_at <= ? AND pruned_through_seq < event_cursor
+                  AND status IN ('completed', 'failed', 'cancelled', 'timed_out')
+                ORDER BY replay_expires_at, run_id LIMIT 1
+            """, (now,)).fetchone()
+            if run is None:
+                return 0
+            tail = conn.execute("""
+                SELECT seq FROM run_events WHERE run_id = ? AND seq > ?
+                ORDER BY seq LIMIT 1 OFFSET ?
+            """, (run["run_id"], run["pruned_through_seq"], max(1, limit))).fetchone()
+            boundary = tail["seq"] - 1 if tail else run["event_cursor"]
+            deleted = conn.execute("""
+                DELETE FROM run_events WHERE run_id = ? AND seq <= ?
+            """, (run["run_id"], boundary)).rowcount
+            conn.execute(
+                "UPDATE agent_runs SET pruned_through_seq = ? WHERE run_id = ?",
+                (boundary, run["run_id"]),
+            )
+            return deleted
+
+    @retry_sqlite
     def list_agent_run_events(
         self,
         run_id: str,
         *,
         after_seq: int = 0,
         limit: int = 1000,
+        require_replay: bool = False,
     ) -> list[dict[str, Any]]:
         with self._connect(independent=True) as conn:
+            if require_replay:
+                conn.execute("BEGIN")
+                run = conn.execute(
+                    "SELECT pruned_through_seq FROM agent_runs WHERE run_id = ?", (run_id,),
+                ).fetchone()
+                if run is not None and after_seq < run["pruned_through_seq"]:
+                    raise RunReplayExpired(run_id, run["pruned_through_seq"])
             rows = conn.execute(
                 """
                 SELECT * FROM run_events

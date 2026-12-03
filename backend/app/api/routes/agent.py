@@ -17,7 +17,7 @@ from app.services.session_service import session_service
 from app.services.session_inspection import inspect_context, inspect_tools
 from app.services.durable_io import durable_io, finish_on_cancel
 from app.services.cross_chat_service import CrossChatDenied, cross_chat_service
-from app.services.store import store_service
+from app.services.store import RunReplayExpired, store_service
 from app.services.timeline_service import timeline_service
 from app.services.transcript_service import transcript_service
 
@@ -90,6 +90,8 @@ def _run_stream(session, run_id: str, after_seq: int, *, leading=()) -> Streamin
                         return
             finally:
                 await agent_run_service.unsubscribe(run_id, queue)
+        except RunReplayExpired as exc:
+            yield _sse(AgentEvent(type="replay_expired", session_id=session.session_id, run_id=run_id, payload=exc.detail()))
         except Exception:
             # 有 run ID 时让客户端按最后确认的游标续订；传输故障不是业务终态。
             logger.exception("Failed to stream agent run %s after %s", run_id, after_seq)
@@ -435,4 +437,7 @@ async def stream_run_events(
     if run is None or str(run["session_id"]) != session_id:
         raise HTTPException(status_code=404, detail="运行不存在于当前会话")
 
+    pruned_through = int(run.get("pruned_through_seq") or 0)
+    if after_seq < pruned_through:
+        raise HTTPException(status_code=410, detail=RunReplayExpired(run_id, pruned_through).detail())
     return _run_stream(session, run_id, after_seq)

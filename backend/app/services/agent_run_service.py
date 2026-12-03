@@ -43,6 +43,7 @@ class LiveRunState:
 
 
 HOST_EVENT_QUEUE_LIMIT = 4096
+RUN_EVENT_PRUNE_BATCHES_PER_SWEEP = 32
 
 
 class AgentRunBusy(RuntimeError):
@@ -113,6 +114,7 @@ class AgentRunService:
         session.finish_run(run_id)
         session.active_run_view = None
         session_service.persist(session)
+        store_service.schedule_agent_run_event_expiry(run_id)
         logger.info("Expired waiting agent run %s after %s seconds", run_id, timeout)
         return True
 
@@ -123,6 +125,14 @@ class AgentRunService:
                     self.expire_waiting_inputs_once()
             except Exception:
                 logger.exception("Failed to sweep waiting agent runs")
+            if settings.agent_run_event_retention_seconds:
+                try:
+                    for _ in range(RUN_EVENT_PRUNE_BATCHES_PER_SWEEP):
+                        if lifecycle_service.draining or not await durable_io(store_service.prune_expired_agent_run_events):
+                            break
+                        await asyncio.sleep(0.05)
+                except Exception:
+                    logger.exception("Failed to prune expired agent run events")
             await asyncio.sleep(settings.agent_waiting_input_sweep_interval_seconds)
 
     @lifecycle_service.admitted("run_admission")
@@ -374,7 +384,7 @@ class AgentRunService:
             raise RuntimeError("目标运行不存在。")
         queue = asyncio.Queue()
         if replay_history:
-            for row in store_service.list_agent_run_events(run_id, limit=100_000):
+            for row in await durable_io(store_service.list_agent_run_events, run_id, limit=100_000, require_replay=True):
                 await queue.put(
                     self._event_from_row(run_id, str(run["session_id"]), row)
                 )
@@ -415,7 +425,7 @@ class AgentRunService:
             raise RuntimeError("目标运行不存在。")
         return [
             self._event_from_row(run_id, str(run["session_id"]), row)
-            for row in store_service.list_agent_run_events(run_id, after_seq=after_seq, limit=100_000)
+            for row in store_service.list_agent_run_events(run_id, after_seq=after_seq, limit=100_000, require_replay=True)
         ]
 
     async def publish_event(self, run_id: str, event: AgentEvent) -> None:
@@ -447,6 +457,7 @@ class AgentRunService:
             if cancelled is not None:
                 board, elicitation = runtime_state_service.settle_stopped_run(session)
                 await session_service.persist_async(session)
+                await durable_io(store_service.schedule_agent_run_event_expiry, waiting_run_id)
                 return {"success": True, "run_id": waiting_run_id, "status": "stopped", "partial_content": "",
                         "workboard": board.model_dump(mode="json"), "elicitation": elicitation.model_dump(mode="json")}
         if active is not None:
@@ -641,12 +652,14 @@ class AgentRunService:
                         logger.exception("Failed to settle runtime state for agent run %s", run_id)
                         terminal_event = make_event(session, "completed", elapsed_ms=self._active_elapsed_ms(session), subtype="error_cleanup")
                 # 保留上游的异常隔离，记录/持久化失败不能阻止运行锁的释放。
+                finalize_replay = False
                 try:
                     from app.services.context.history_store import history_store
                     history_store.recover_attempts(session, include_run_id=run_id)
                     if self._status_for_event(terminal_event) in {"failed", "cancelled", "timed_out"}:
                         self._persist_aborted_projection(session, run_id)
                     self._finalize_transcript(session)
+                    finalize_replay = True
                 except Exception:
                     logger.exception("Failed to finalize transcript for agent run %s", run_id)
                 session.finish_run(run_id)
@@ -654,6 +667,7 @@ class AgentRunService:
                     await session_service.persist_async(session)
                 except Exception:
                     logger.exception("Failed to persist session after agent run %s", run_id)
+                    finalize_replay = False
                     terminal_event = make_event(session, "completed", elapsed_ms=0, subtype="error_cleanup")
                 if self._status_for_event(terminal_event) in {"failed", "cancelled", "timed_out"}:
                     from app.services.subagent_service import subagent_service
@@ -663,7 +677,7 @@ class AgentRunService:
                     except Exception:
                         logger.exception("Failed to cancel subagents for parent agent run %s", run_id)
                 try:
-                    await self._publish(run_id, terminal_event)
+                    await self._publish(run_id, terminal_event, finalize_replay=finalize_replay)
                 except Exception:
                     logger.exception("Failed to publish terminal event for agent run %s", run_id)
                     try:
@@ -688,15 +702,20 @@ class AgentRunService:
             seq=int(row["seq"]), event_id=f"{run_id}:{row['seq']}", timestamp=str(row["created_at"]),
             payload=payload, **metadata)
 
-    async def _publish(self, run_id: str, event: AgentEvent, *, session: AgentSession | None = None) -> int:
+    async def _publish(
+        self, run_id: str, event: AgentEvent, *, session: AgentSession | None = None,
+        finalize_replay: bool = False,
+    ) -> int | None:
         # 已入队的发布在取消时也要完成提交与投影，避免留下游标空洞。
         lock = self._publish_locks.get(run_id)
         if lock is None:
             lock = self._publish_locks[run_id] = asyncio.Lock()
         async with lock:
-            return await finish_on_cancel(self._commit_and_publish(run_id, event, session))
+            return await finish_on_cancel(self._commit_and_publish(run_id, event, session, finalize_replay))
 
-    async def _commit_and_publish(self, run_id: str, event: AgentEvent, session: AgentSession | None) -> int:
+    async def _commit_and_publish(
+        self, run_id: str, event: AgentEvent, session: AgentSession | None, finalize_replay: bool,
+    ) -> int | None:
         subscribers: list[asyncio.Queue[AgentEvent | None]] = []
         event.run_id = run_id
         status = self._status_for_event(event)
@@ -717,7 +736,10 @@ class AgentRunService:
             status=status,
             result=result,
             error=error,
+            finalize_replay=finalize_replay,
         )
+        if event.seq is None:
+            return None
         published_seq = event.seq
         event.event_id = f"{run_id}:{published_seq}"
         current_session = session or session_service._sessions.get(event.session_id)

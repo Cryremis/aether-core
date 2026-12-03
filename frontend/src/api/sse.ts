@@ -69,6 +69,12 @@ export class RunStreamInterruptedError extends Error {
   }
 }
 
+export class RunReplayExpiredError extends Error {
+  constructor() {
+    super("运行事件已过期，请重新读取会话结果。");
+  }
+}
+
 export class RunStreamHttpError extends Error {
   constructor(public status: number) { super(`恢复运行订阅失败: ${status}`); }
   get retryable() { return this.status === 408 || this.status === 429 || this.status >= 500; }
@@ -118,6 +124,7 @@ export async function consumeResumableRun(
           const incoming = typeof event.run_id === "string" ? event.run_id : event.type === "run_started" && typeof payload?.run_id === "string" ? payload.run_id : undefined;
           if (incoming && runId && incoming !== runId) throw new ProtocolStreamError("运行事件标识不匹配");
           runId = incoming ?? runId;
+          if (event.type === "replay_expired") throw new RunReplayExpiredError();
           if (!initialCursorKnown && initialBody === body && event.type === "session_created"
               && typeof payload?.resume_after_seq === "number" && Number.isSafeInteger(payload.resume_after_seq)
               && payload.resume_after_seq >= 0 && runId) {
@@ -151,6 +158,7 @@ export async function consumeResumableRun(
         throw new EventGap("运行流在终态前结束");
       } catch (error) {
         if (callbackFailed || options.signal?.aborted || error instanceof SyntaxError || error instanceof ProtocolStreamError
+            || error instanceof RunReplayExpiredError
             || (error instanceof RunStreamHttpError && !error.retryable) || !runId) throw error;
         outageStartedAt ??= Date.now();
         const remaining = (options.retryWindowMs ?? 120_000) - (Date.now() - outageStartedAt);

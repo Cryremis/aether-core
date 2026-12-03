@@ -10,7 +10,7 @@ from app.schemas.agent import AgentEvent
 from app.services.agent_run_service import AgentRunService, LiveRunState
 from app.services.context.history_store import history_store
 from app.services.session_service import SessionService
-from app.services.store import store_service
+from app.services.store import RunReplayExpired, store_service
 from app.services.tool_execution_service import ToolExecutionService
 
 
@@ -126,6 +126,7 @@ def test_publish_waits_for_commit_and_cancellation_preserves_sequence(sessions, 
 
 
 def test_checkpoint_reuses_unchanged_versions_and_restores_partial_run(sessions, monkeypatch):
+    monkeypatch.setattr(settings, "agent_run_event_retention_seconds", 86400)
     session = sessions.get_or_create("incremental")
     session.messages = [
         {"message_id": "a", "role": "user", "content": "保留"},
@@ -160,6 +161,70 @@ def test_checkpoint_reuses_unchanged_versions_and_restores_partial_run(sessions,
     assert restored.messages[-1]["content"] == "已提交的片段"
     assert restored.active_run_view is None
     assert [event.seq for event in service.list_events_after("interrupted", 0)] == [1, 2, 3]
+    assert store_service.get_agent_run("interrupted")["replay_expires_at"]
+    with store_service._connect() as conn:
+        conn.execute("UPDATE agent_runs SET replay_expires_at = '2000-01-01' WHERE run_id = 'interrupted'")
+    assert store_service.prune_expired_agent_run_events() == 3
+    restored = SessionService().get_or_create(session.session_id)
+    assert restored.messages[-1]["content"] == "已提交的片段"
+
+
+
+def test_finalized_run_prunes_in_batches_and_recovers_from_saved_messages(sessions, monkeypatch):
+    from app.runtime.engine import agent_engine
+
+    monkeypatch.setattr(settings, "agent_run_event_retention_seconds", 86400)
+    session = sessions.get_or_create("run_retention")
+    service = AgentRunService()
+
+    async def model(current, message, *, run_id, **kwargs):
+        history_store.start_attempt(current.session_id, "attempt", {"run_id": run_id, "turn_index": 1})
+        yield delta(current, "已保存", attempt_id="attempt")
+        yield delta(current, "的部分输出", attempt_id="attempt")
+        yield AgentEvent(type="completed", session_id=current.session_id, payload={"subtype": "aborted"})
+
+    monkeypatch.setattr(agent_engine, "stream_chat", model)
+
+    async def exercise():
+        run_id = await service.start_chat_run(session, "test")
+        await service.wait_for_run(run_id)
+        return run_id
+
+    run_id = asyncio.run(exercise())
+    run = store_service.get_agent_run(run_id)
+    assert run["status"] == "cancelled"
+    assert run["replay_expires_at"]
+    assert run["event_cursor"] >= 3
+    assert store_service.append_agent_run_event(run_id=run_id, event_type="subagent_completed", payload={}) is None
+
+    for other_run, status in (("previous", "completed"), ("paused", "waiting_input")):
+        other_session = f"session_{other_run}"
+        store_service.create_agent_run(run_id=other_run, session_id=other_session, status=status)
+        store_service.append_agent_run_event(run_id=other_run, event_type="content_delta", payload={"delta": "keep"})
+    store_service.schedule_agent_run_event_expiry("paused")
+    assert store_service.prune_expired_agent_run_events() == 0
+
+    with store_service._connect() as conn:
+        conn.execute("UPDATE agent_runs SET replay_expires_at = ? WHERE run_id = ?", ("2000-01-01", run_id))
+    assert store_service.prune_expired_agent_run_events(limit=2) == 2
+    with pytest.raises(RunReplayExpired) as error:
+        service.list_events_after(run_id, 1)
+    assert error.value.pruned_through_seq == 2
+    assert service.list_events_after(run_id, 2)[0].seq == 3
+
+    monkeypatch.setattr(settings, "agent_run_event_retention_seconds", 0)
+    assert store_service.prune_expired_agent_run_events() == 0
+    monkeypatch.setattr(settings, "agent_run_event_retention_seconds", 86400)
+
+    assert store_service.prune_expired_agent_run_events() == run["event_cursor"] - 2
+    assert store_service.prune_expired_agent_run_events() == 0
+    assert not store_service.list_agent_run_events(run_id)
+    assert store_service.list_agent_run_events("previous")
+    assert store_service.list_agent_run_events("paused")
+    assert store_service.get_agent_run(run_id)["event_cursor"] == run["event_cursor"]
+
+    restored = SessionService().get_or_create(session.session_id)
+    assert any(message.get("content") == "已保存的部分输出" for message in restored.messages)
 
 
 def test_final_checkpoint_failure_cannot_publish_success(sessions, monkeypatch):
@@ -187,7 +252,9 @@ def test_final_checkpoint_failure_cannot_publish_success(sessions, monkeypatch):
     async def exercise():
         run_id = await service.start_chat_run(session, "test")
         await service.wait_for_run(run_id)
-        assert store_service.get_agent_run(run_id)["status"] == "failed"
+        run = store_service.get_agent_run(run_id)
+        assert run["status"] == "failed"
+        assert run["replay_expires_at"] is None
         assert service.list_events_after(run_id, 0)[-1].payload["subtype"] == "error_cleanup"
 
     asyncio.run(exercise())

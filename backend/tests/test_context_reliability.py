@@ -401,6 +401,43 @@ def test_run_resume_route_replays_gap_and_filters_live_duplicates(monkeypatch):
     assert len(queued) == 1
 
 
+def test_expired_workbench_replay_is_explicit_before_and_after_sse_starts(monkeypatch):
+    from fastapi import HTTPException
+
+    from app.api.routes import agent as route
+    from app.services.store import RunReplayExpired
+
+    session = AgentSession("resume")
+    run = {"session_id": session.session_id, "pruned_through_seq": 3}
+    monkeypatch.setattr(route, "_ensure_session_access", lambda *args: session)
+    monkeypatch.setattr(route.store_service, "get_agent_run", lambda run_id: run)
+
+    async def exercise():
+        with pytest.raises(HTTPException) as response:
+            await route.stream_run_events("resume", "run", auth=None, after_seq=2)
+        assert response.value.status_code == 410
+        assert response.value.detail["code"] == "RUN_REPLAY_EXPIRED"
+
+        async def subscribe(*args, **kwargs):
+            return asyncio.Queue(), False
+
+        async def unsubscribe(*args):
+            return None
+
+        def expired(*args):
+            raise RunReplayExpired("run", 4)
+
+        monkeypatch.setattr(route.agent_run_service, "subscribe_from", subscribe)
+        monkeypatch.setattr(route.agent_run_service, "unsubscribe", unsubscribe)
+        monkeypatch.setattr(route.agent_run_service, "list_events_after", expired)
+        stream = await route.stream_run_events("resume", "run", auth=None, after_seq=3)
+        frames = [frame async for frame in stream.body_iterator]
+        assert "event: replay_expired" in frames[-1]
+        assert '"pruned_through_seq":4' in frames[-1]
+
+    asyncio.run(exercise())
+
+
 def test_run_resume_route_rejects_other_session(monkeypatch):
     from app.api.routes import agent as route
     from fastapi import HTTPException

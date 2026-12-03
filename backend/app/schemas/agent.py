@@ -49,6 +49,7 @@ class AgentEvent(BaseModel):
         "assistant_visible_started",
         "stream_retry",
         "stream_end",
+        "replay_expired",
         "artifact_created",
         "files_snapshot",
         "runtime_created",

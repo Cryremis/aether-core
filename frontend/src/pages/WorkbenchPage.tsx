@@ -43,7 +43,7 @@ import {
   uploadSkill,
   type TranscriptChatMessage,
 } from "../api/client";
-import { RunStreamInterruptedError } from "../api/sse";
+import { RunReplayExpiredError, RunStreamInterruptedError } from "../api/sse";
 import { ElicitationPanel } from "../components/ElicitationPanel";
 import { WorkboardDock } from "../components/WorkboardDock";
 import { ChatTimeline } from "../components/workbench/ChatTimeline";
@@ -940,7 +940,7 @@ window.addEventListener("resize", handleResize);
     const recovering = reloadTargetRef.current === targetSessionId;
     reloadTargetRef.current = null;
 
-    if (newlyCreatedSessionRef.current === targetSessionId) {
+    if (!recovering && newlyCreatedSessionRef.current === targetSessionId) {
       newlyCreatedSessionRef.current = null;
       return;
     }
@@ -1006,10 +1006,13 @@ window.addEventListener("resize", handleResize);
           reconnectRefs,
           isChildView ? childLiveRunRef : liveRunRef,
         );
+        let replayExpired = false;
         void streamRunEvents(targetSessionId, activeRun.run_id, handleEvent, reconnectAbortController.signal, activeRun.last_seq ?? 0)
           .catch((streamError) => {
             if (!(streamError instanceof Error && streamError.name === "AbortError")) {
-              if (streamError instanceof RunStreamInterruptedError) {
+              if (streamError instanceof RunReplayExpiredError) {
+                replayExpired = true;
+              } else if (streamError instanceof RunStreamInterruptedError) {
                 setConnectionNotice("连接仍未恢复，任务进度已保留。");
                 setReconnectAvailable(true);
               } else {
@@ -1032,6 +1035,7 @@ window.addEventListener("resize", handleResize);
               setBusy(false);
               void onSessionRefresh?.();
             }
+            if (replayExpired && !historyRequest.signal.aborted) requestSessionReload(targetSessionId);
           });
       })
       .catch((loadError) => {
@@ -1915,6 +1919,9 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
       streamEndedWithError = true;
       if (chatError instanceof Error && chatError.name === "AbortError") {
         wasAborted = true;
+      } else if (chatError instanceof RunReplayExpiredError) {
+        streamDisconnected = true;
+        if (effectiveSessionId) requestSessionReload(effectiveSessionId);
       } else if (chatError instanceof RunStreamInterruptedError) {
         streamDisconnected = true;
         setConnectionNotice("连接仍未恢复，任务进度已保留。");
@@ -2076,6 +2083,8 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
       } catch (chatError) {
         if (chatError instanceof Error && chatError.name === "AbortError") {
           wasAborted = true;
+        } else if (chatError instanceof RunReplayExpiredError) {
+          requestSessionReload(effectiveSessionId);
         } else {
           setError(chatError instanceof Error ? chatError.message : "重跑失败");
         }
@@ -2248,7 +2257,9 @@ const handleEditUserMessage = async (messageId: string, editedContent: string) =
         { clientMessageId },
       );
     } catch (err) {
-      if (err instanceof RunStreamInterruptedError) {
+      if (err instanceof RunReplayExpiredError) {
+        requestSessionReload(effectiveSessionId);
+      } else if (err instanceof RunStreamInterruptedError) {
         setConnectionNotice("答案已提交，连接仍未恢复。");
         setReconnectAvailable(true);
       } else if (!(err instanceof Error && err.name === "AbortError")) {

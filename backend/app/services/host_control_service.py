@@ -228,7 +228,7 @@ class HostControlService:
         limit: int,
     ) -> list[dict[str, Any]]:
         run = self.get_run(platform=platform, run_id=run_id)
-        rows = store_service.list_agent_run_events(run_id, after_seq=after_seq, limit=limit)
+        rows = store_service.list_agent_run_events(run_id, after_seq=after_seq, limit=limit, require_replay=True)
         run = store_service.get_agent_run(run_id) or run
         resolved = self.closed_question_ids(str(run["session_id"])) if any(row["type"] == "ask_requested" for row in rows) else set()
         for row in rows:
@@ -276,15 +276,22 @@ class HostControlService:
         limit: int,
         include_subagents: bool,
         run_statuses: set[str] | None = None,
+        run_id: str | None = None,
     ) -> dict[str, Any]:
         conversation = self._conversation(platform, conversation_id)
         session = session_service.get_or_create(str(conversation["session_id"]))
         candidates: list[dict[str, Any]] = []
 
         for message in transcript_service.visible_session_messages(session):
-            if str(message.get("role")) != "assistant" or not message.get("content"):
+            if message.get("role") != "assistant" or message.get("visible_in_transcript") is False:
                 continue
-            if message.get("visible_in_transcript") is False:
+            if run_id is not None and message.get("run_id") != run_id:
+                continue
+            content = message.get("content")
+            if not content and run_id is not None:
+                content = "".join(str(block.get("content") or "") for block in message.get("blocks") or []
+                                  if block.get("kind") == "content")
+            if not content:
                 continue
             candidates.append(
                 {
@@ -292,13 +299,15 @@ class HostControlService:
                     "run_id": str(message.get("run_id")) if message.get("run_id") else None,
                     "agent_id": None,
                     "subagent_id": None,
-                    "content": str(message.get("content") or ""),
+                    "content": str(content),
                     "created_at": str(message.get("timestamp") or conversation.get("updated_at") or ""),
                 }
             )
 
         if include_subagents:
             for row in store_service.list_subagents_for_session(str(conversation["session_id"])):
+                if run_id is not None and row.get("latest_run_id") != run_id:
+                    continue
                 if not row.get("result_text") and not row.get("error_text"):
                     continue
                 candidates.append(
