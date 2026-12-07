@@ -55,17 +55,18 @@ def _platform(platform_id: int, auth: AuthContext) -> dict:
 
 class McpConfigRequest(BaseModel):
     name: str
-    transport: str
+    transport: str | None = None
     command: list[str] = Field(default_factory=list)
     args: list[str] = Field(default_factory=list)
     url: str | None = None
-    env: dict[str, str] = Field(default_factory=dict)
-    headers: dict[str, str] = Field(default_factory=dict)
+    env: dict[str, str] | None = None
+    headers: dict[str, str] | None = None
     auth: Literal["none", "oauth"] = "none"
     oauth_scopes: str = ""
     description: str = ""
     startup_timeout_sec: int = 10
     tool_timeout_sec: int = 60
+    enabled: bool = True
 
 
 @router.get("")
@@ -105,7 +106,7 @@ async def upload_user_skill(skill_file: UploadFile = File(...), auth: AuthContex
     return ApiResponse(message="用户技能已保存", data=items)
 
 
-@router.delete("/skills/{name}")
+@router.delete("/skills/{name:path}")
 def delete_user_skill(name: str, auth: AuthContext = Depends(get_auth_context)) -> ApiResponse:
     if not capability_service.delete_skill(name, **_identity(auth)):
         raise HTTPException(status_code=404, detail="技能不存在")
@@ -121,24 +122,25 @@ def add_user_mcp(
     auth: AuthContext = Depends(get_auth_context),
 ) -> ApiResponse:
     try:
+        config = request.model_dump(exclude_none=True)
         if scope == "session":
             if not session_id:
                 raise CapabilityValidationError("会话级 MCP 需要 session_id")
             session = _session(session_id, auth)
-            existing = next((entry for entry in session.session_mcp if entry["name"] == request.name), None)
-            item = dict(capability_service._validate_mcp(request.model_dump(), existing=existing), scope="session")
+            existing = next((entry for entry in session.session_mcp if entry["name"] == request.name.strip()), None)
+            item = dict(capability_service._validate_mcp(config, existing=existing), scope="session")
             session.session_mcp = [entry for entry in session.session_mcp if entry["name"] != item["name"]] + [item]
             session_service.persist(session)
         elif scope == "platform":
             if platform_id is None:
                 raise CapabilityValidationError("平台级 MCP 需要 platform_id")
             platform = _platform(platform_id, auth)
-            item = capability_service.upsert_platform_mcp(platform["platform_key"], request.model_dump())
+            item = capability_service.upsert_platform_mcp(platform["platform_key"], config)
         else:
-            item = capability_service.upsert_mcp(request.model_dump(), **_identity(auth))
+            item = capability_service.upsert_mcp(config, **_identity(auth))
     except CapabilityValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return ApiResponse(message="MCP 配置已保存", data=item)
+    return ApiResponse(message="MCP 配置已保存", data=capability_service._public_mcp(item) if scope == "session" else item)
 
 
 @router.delete("/mcp/{name}")

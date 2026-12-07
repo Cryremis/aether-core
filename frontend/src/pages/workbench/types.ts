@@ -12,6 +12,7 @@ export type FileItem = {
 };
 
 export type SkillItem = {
+  capability_id?: string | null;
   market_entry_id?: string | null;
   name: string;
   description: string;

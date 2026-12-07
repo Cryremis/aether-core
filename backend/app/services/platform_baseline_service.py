@@ -319,10 +319,16 @@ class PlatformBaselineService:
     def delete_skill(self, platform_key: str, *, skill_name: str) -> None:
         root = self.ensure_platform_root(platform_key)
         skills_root = root / "skills"
-        normalized = self._slugify(skill_name)
-        candidates = [skills_root / normalized]
+        from app.services.skill_names import skill_key
+
+        normalized = skill_key(skill_name)
+        for item in self.list_skills(platform_key):
+            if skill_key(item.name) == normalized:
+                shutil.rmtree((root / item.relative_path).parent)
+                return
+        candidates = []
         for skill_dir in skills_root.iterdir() if skills_root.exists() else []:
-            if skill_dir.is_dir() and self._slugify(skill_dir.name) == normalized:
+            if skill_dir.is_dir() and skill_key(skill_dir.name) == normalized:
                 candidates.append(skill_dir)
 
         for candidate in candidates:

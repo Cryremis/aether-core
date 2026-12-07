@@ -43,6 +43,7 @@ class Settings(BaseSettings):
     context_compaction_model_enabled: bool = True
 
     http_client_ssl_verify: bool = True
+    mcp_allowed_private_hosts: str = ""
 
     auth_secret_key: str = "aethercore-dev-secret-key"
     auth_algorithm: str = "HS256"

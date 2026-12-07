@@ -9,7 +9,9 @@ import {
 } from "../../api/client";
 import type { SkillItem } from "../../pages/workbench/types";
 import { CapabilityPreviewDialog, type PreviewTarget } from "./CapabilityPreviewDialog";
+import { ExtensionCredentials } from "./ExtensionCredentials";
 import { WorkbenchIcons as Icons } from "./WorkbenchIcons";
+import { buildMcpConfig, emptyMcpForm, McpFormFields as McpForm } from "./McpConfigFields";
 
 type Scope = "session" | "user";
 type Dialog = "skill" | "mcp" | "store" | null;
@@ -22,10 +24,6 @@ type Props = {
   onRefresh: () => void;
 };
 
-const emptyMcpForm = {
-  name: "", description: "", transport: "streamable_http", url: "", command: "",
-  args: "", env: [{ name: "", value: "" }], headers: [{ name: "", value: "" }], auth: "none", oauthScopes: "", json: "",
-};
 const emptyPublishForm: PublishForm = { kind: "skill", name: "", description: "", version: "1.0.0" };
 
 // 把用户选择的文件夹打包为 zip 技能包（添加与发布共用）
@@ -34,33 +32,6 @@ async function zipFiles(files: FileList): Promise<File> {
   for (const file of Array.from(files)) archive.file(file.webkitRelativePath || file.name, file);
   const blob = await archive.generateAsync({ type: "blob" });
   return new File([blob], "skill-folder.zip", { type: "application/zip" });
-}
-
-function parseMcpJson(value: string): Record<string, unknown> {
-  const parsed = JSON.parse(value);
-  if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") throw new Error("MCP 配置必须是 JSON 对象");
-  const root = parsed as Record<string, unknown>;
-  if (!root.mcpServers) return root;
-  const entries = Object.entries(root.mcpServers as Record<string, Record<string, unknown>>);
-  if (entries.length !== 1) throw new Error("一次只能添加一个 MCP server");
-  const [name, server] = entries[0];
-  return {
-    name, ...server,
-    command: typeof server.command === "string" ? [server.command] : server.command ?? [],
-    transport: server.url ? "streamable_http" : "stdio",
-  };
-}
-
-// McpForm 表单字段 → 后端 _validate_mcp 期望的扁平配置对象
-function buildMcpConfig(form: typeof emptyMcpForm) {
-  if (form.json.trim()) return parseMcpJson(form.json);
-  return {
-    name: form.name, description: form.description, transport: form.transport,
-    url: form.transport === "streamable_http" ? form.url : null,
-    command: form.transport === "stdio" ? form.command.trim().split(/\s+/).filter(Boolean) : [],
-    args: form.args.trim().split(/\s+/).filter(Boolean),
-    auth: form.auth, oauth_scopes: form.oauthScopes,
-  };
 }
 
 export function CapabilityPanel({ sessionId, skills, isEmbedMode, onUploadSessionSkill, onRefresh }: Props) {
@@ -149,7 +120,7 @@ export function CapabilityPanel({ sessionId, skills, isEmbedMode, onUploadSessio
     setBusy(true); setError("");
     try {
       const config = buildMcpConfig(mcpForm);
-      await saveMcp({ ...config, env: Object.fromEntries(mcpForm.env.filter((item) => item.name.trim()).map((item) => [item.name.trim(), item.value])), headers: Object.fromEntries(mcpForm.headers.filter((item) => item.name.trim()).map((item) => [item.name.trim(), item.value])) }, scope, { sessionId });
+      await saveMcp(config, scope, { sessionId });
       setMcpForm(emptyMcpForm); setDialog(null); await refresh();
     } catch (reason) { setError(reason instanceof Error ? reason.message : "添加失败"); }
     finally { setBusy(false); }
@@ -205,7 +176,7 @@ export function CapabilityPanel({ sessionId, skills, isEmbedMode, onUploadSessio
       <div className="item-list">
         {skills.length === 0 ? <div className="empty-state">暂无 Skill</div> : null}
         {skills.map((item) => {
-        const key = `skill:${item.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")}`;
+        const key = item.capability_id || ("skill:" + item.name.normalize("NFKC").trim().toLowerCase());
         return <article key={`${item.source}:${item.name}`} className="resource-card block">
           <div className="flex-row"><button type="button" className="capability-preview-link" title={`${item.name} 详情`} onClick={() => setPreview({ skill: item })}>{item.name}</button><span className="badge">{item.source}</span><input type="checkbox" checked={!disabled.includes(key)} onChange={() => toggle(key)} aria-label={`启用 ${item.name}`} /></div>
           <p className="desc">{item.description}</p>
@@ -265,41 +236,6 @@ export function CapabilityPanel({ sessionId, skills, isEmbedMode, onUploadSessio
       <CapabilityPreviewDialog target={preview} sessionId={sessionId} onClose={() => setPreview(null)} onInstalled={refresh} />,
       document.body,
     ) : null}
-  </div>;
-}
-
-function McpForm({ form, setForm, allowCredentials = true }: { form: typeof emptyMcpForm; setForm: (form: typeof emptyMcpForm) => void; allowCredentials?: boolean }) {
-  const updateRow = (key: "env" | "headers", index: number, field: "name" | "value", value: string) => {
-    const rows = form[key].map((row, rowIndex) => rowIndex === index ? { ...row, [field]: value } : row);
-    setForm({ ...form, [key]: rows });
-  };
-  const addRow = (key: "env" | "headers") => setForm({ ...form, [key]: [...form[key], { name: "", value: "" }] });
-  const removeRow = (key: "env" | "headers", index: number) => setForm({ ...form, [key]: form[key].filter((_, rowIndex) => rowIndex !== index) });
-  return <div className="form-grid capability-form">
-    <label className="full-width">标准 MCP JSON（可选）<textarea rows={5} placeholder={'{"mcpServers":{"docs":{"url":"https://example.com/mcp"}}}'} value={form.json} onChange={(event) => setForm({ ...form, json: event.target.value })} /></label>
-    {!form.json.trim() ? <>
-      <label>名称<input placeholder="server 名称" value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} /></label><label>说明<input placeholder="一句话说明用途" value={form.description} onChange={(event) => setForm({ ...form, description: event.target.value })} /></label>
-      <label>传输<select value={form.transport} onChange={(event) => setForm({ ...form, transport: event.target.value })}><option value="streamable_http">Streamable HTTP</option><option value="stdio">STDIO</option></select></label>
-      {form.transport === "stdio" ? <label>命令<input placeholder="npx -y server" value={form.command} onChange={(event) => setForm({ ...form, command: event.target.value })} /></label> : <label>HTTPS URL<input placeholder="https://example.com/mcp" value={form.url} onChange={(event) => setForm({ ...form, url: event.target.value })} /></label>}
-      <label>参数<input placeholder="空格分隔，可留空" value={form.args} onChange={(event) => setForm({ ...form, args: event.target.value })} /></label><label>认证<select value={form.auth} onChange={(event) => setForm({ ...form, auth: event.target.value })}><option value="none">无 / 请求头</option><option value="oauth">OAuth 2.1</option></select></label>
-      {form.auth === "oauth" ? <label>OAuth scopes<input placeholder="逗号分隔，可留空" value={form.oauthScopes} onChange={(event) => setForm({ ...form, oauthScopes: event.target.value })} /></label> : null}
-      {allowCredentials ? <>
-        <KeyValueRows label="环境变量" rows={form.env} onChange={(index, field, value) => updateRow("env", index, field, value)} onAdd={() => addRow("env")} onRemove={(index) => removeRow("env", index)} />
-        <KeyValueRows label="请求头" rows={form.headers} onChange={(index, field, value) => updateRow("headers", index, field, value)} onAdd={() => addRow("headers")} onRemove={(index) => removeRow("headers", index)} />
-      </> : null}
-    </> : null}
-  </div>;
-}
-
-/* 键值行编辑：环境变量 / 请求头，行可增删 */
-function KeyValueRows({ label, rows, onChange, onAdd, onRemove }: { label: string; rows: { name: string; value: string }[]; onChange: (index: number, field: "name" | "value", value: string) => void; onAdd: () => void; onRemove: (index: number) => void }) {
-  return <div className="kv-rows full-width">
-    <div className="kv-rows__header"><strong>{label}</strong><button type="button" className="text-button" onClick={onAdd}>添加一行</button></div>
-    {rows.map((row, index) => <div className="kv-row" key={`${label}-${index}`}>
-      <input aria-label={`${label}名称`} placeholder="名称" value={row.name} onChange={(event) => onChange(index, "name", event.target.value)} />
-      <input aria-label={`${label}值`} placeholder="值" value={row.value} onChange={(event) => onChange(index, "value", event.target.value)} />
-      <button type="button" className="kv-row__remove" aria-label={`删除${label}行`} title="删除此行" onClick={() => onRemove(index)}><Icons.Trash /></button>
-    </div>)}
   </div>;
 }
 
@@ -376,6 +312,7 @@ function StoreDialog({ sessionId, extensions, loading, error, notice, onPublish,
   const [query, setQuery] = useState("");
   const [kindFilter, setKindFilter] = useState<"all" | "skill" | "mcp">("all");
   const [installingId, setInstallingId] = useState<string | null>(null);
+  const [credentials, setCredentials] = useState<ExtensionEntry | null>(null);
   const [installedIds, setInstalledIds] = useState<string[]>([]);
   const [selectedScopes, setSelectedScopes] = useState<Record<string, Scope>>({});
   const [managed, setManaged] = useState<ExtensionEntry[] | null>(null);
@@ -406,12 +343,18 @@ function StoreDialog({ sessionId, extensions, loading, error, notice, onPublish,
 
   const selectScope = (entryId: string, scope: Scope) => setSelectedScopes((current) => ({ ...current, [entryId]: scope }));
 
-  const install = async (item: ExtensionEntry) => {
+  const install = async (item: ExtensionEntry, headers?: Record<string, string>) => {
+    if (item.header_names?.length && !headers) {
+      setError("");
+      setCredentials(item);
+      return;
+    }
     if (installingId) return;
     const scope = selectedScopes[item.entry_id] || "session";
     setInstallingId(item.entry_id); setError("");
     try {
-      await installExtension(item.entry_id, scope, { sessionId, version: item.current_version });
+      await installExtension(item.entry_id, scope, { sessionId, version: item.current_version, headers });
+      setCredentials(null);
       await refresh();
       setInstalledIds((current) => [...current, item.entry_id]);
       window.setTimeout(() => setInstalledIds((current) => current.filter((id) => id !== item.entry_id)), 2400);
@@ -486,7 +429,7 @@ function StoreDialog({ sessionId, extensions, loading, error, notice, onPublish,
               <div className="market-card__meta">
                 <span title="发布者"><Icons.User />{item.submitter_name}{item.submitter_account && item.submitter_account !== item.submitter_name ? `（${item.submitter_account}）` : ""}</span>
                 <span title="安装次数"><Icons.Zap />{item.usage_count} 次安装</span>
-                <span>{item.maintenance_policy === "platform_members" ? "共同维护" : "作者维护"}</span>
+                <span>{item.market_scope === "global" ? "跨平台" : item.maintenance_policy === "platform_members" ? "共同维护" : "作者维护"}</span>
                 <span>{new Date(item.updated_at).toLocaleDateString()}</span>
               </div>
               <div className="market-card__foot">
@@ -503,6 +446,9 @@ function StoreDialog({ sessionId, extensions, loading, error, notice, onPublish,
         </div>}
       </div>
     </section>
+    {credentials && <ExtensionCredentials name={credentials.name} names={credentials.header_names || []}
+      busy={installingId === credentials.entry_id} error={error} onClose={() => setCredentials(null)}
+      onSubmit={(headers) => void install(credentials, headers)} />}
   </div>;
 }
 

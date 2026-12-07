@@ -13,6 +13,7 @@ from app.core.config import settings
 from app.services.artifact_service import artifact_service
 from app.services.capability_service import capability_service
 from app.services.extension_store_service import extension_store_service
+from app.services.skill_names import display_name, skill_directory_name
 from app.services.skill_package import unpack_package
 from app.services.skill_service import skill_service
 
@@ -52,11 +53,9 @@ class SkillAuthoringService:
             raise ValueError("会话工作区未初始化")
         if tool == "skill_init":
             import yaml
-            name = args["name"]
-            if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", name):
-                raise ValueError("名称须为小写字母、数字和短横线，最长 64 字符")
+            name = display_name(args["name"])
             draft_id = uuid.uuid4().hex
-            root = self._draft(session, draft_id) / name
+            root = self._draft(session, draft_id) / skill_directory_name(name)
             root.mkdir(parents=True)
             source_info = {}
             if args.get("source_entry_id"):
@@ -105,7 +104,7 @@ class SkillAuthoringService:
             raise PermissionError("需要当前宿主平台")
         if tool == "skill_market_search":
             query = args.get("query", "").casefold()
-            items = [item for item in extension_store_service.list_entries(session.platform_id) if item["kind"] == "skill" and query in (item["name"] + " " + item["description"]).casefold()]
+            items = [item for item in extension_store_service.list_entries(session.platform_id, include_global=True) if item["kind"] == "skill" and query in (item["name"] + " " + item["description"]).casefold()]
             return {"items": items[max(0, args.get("offset", 0)):][:min(20, max(1, args.get("limit", 10)))], "total": len(items)}
         if tool == "skill_market_inspect":
             item = extension_store_service.inspect(args["entry_id"], session.platform_id, args.get("version"))

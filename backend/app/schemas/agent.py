@@ -99,6 +99,7 @@ class AgentEvent(BaseModel):
 
 
 class SkillCard(BaseModel):
+    capability_id: str | None = None
     market_entry_id: str | None = None
     """技能卡片。"""
 

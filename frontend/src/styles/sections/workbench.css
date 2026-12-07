@@ -4574,3 +4574,18 @@ details[open]::details-content {
     justify-content: space-between;
   }
 }
+
+
+.mcp-json-import {
+  border-bottom: 1px solid var(--border-color);
+  padding: 0 0 8px;
+}
+.mcp-json-import summary {
+  color: var(--text-secondary);
+  cursor: pointer;
+  font-size: .84rem;
+  padding: 4px 0;
+}
+.mcp-json-import[open] label {
+  margin-top: 8px;
+}

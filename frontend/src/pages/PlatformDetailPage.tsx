@@ -10,7 +10,7 @@ const TAB_ITEMS = [
   { key: "llm", path: "llm" },
   { key: "prompt", path: "prompt" },
   { key: "baseline", path: "baseline" },
-  { key: "mcp", path: "mcp" },
+  { key: "presets", path: "presets" },
   { key: "image", path: "image" },
   { key: "proxy", path: "proxy" },
   { key: "runtime", path: "runtime" },

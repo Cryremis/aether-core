@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
 import os
+import re
 import socket
 import time
 import uuid
@@ -19,6 +21,7 @@ from mcp.client.auth import OAuthClientProvider
 from mcp.shared.auth import OAuthClientInformationFull, OAuthClientMetadata, OAuthToken
 
 from app.core.config import settings
+from app.services.capability_service import parse_remote_mcp_url
 from app.services.session_types import AgentSession
 from app.services.store import store_service
 from app.services.workspace_runtime_service import workspace_runtime_service
@@ -148,7 +151,7 @@ class McpRuntimeService:
                 if config.get("auth") == "oauth" and auth_provider is None:
                     auth_provider = self._oauth_provider(config)
                 client = httpx.AsyncClient(
-                    headers={str(k): str(v) for k, v in (config.get("headers") or {}).items()},
+                    headers=httpx.Headers(config.get("headers") or {}, encoding="utf-8"),
                     auth=auth_provider,
                     verify=settings.http_client_ssl_verify,
                     follow_redirects=False,
@@ -246,18 +249,25 @@ class McpRuntimeService:
         )
 
     async def _validate_remote_url(self, url: str) -> None:
-        parsed = urlparse(url)
-        if parsed.scheme != "https" or not parsed.hostname:
-            raise McpRuntimeError("远程 MCP 仅允许 HTTPS")
-        infos = await asyncio.get_running_loop().getaddrinfo(parsed.hostname, parsed.port or 443, type=socket.SOCK_STREAM)
+        parsed = parse_remote_mcp_url(url)
+        allowed = {host.strip().lower().rstrip(".") for host in settings.mcp_allowed_private_hosts.split(",")}
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        infos = await asyncio.get_running_loop().getaddrinfo(parsed.hostname, port, type=socket.SOCK_STREAM)
+        if parsed.hostname.lower().rstrip(".") in allowed:
+            return
         for info in infos:
             address = ipaddress.ip_address(info[4][0])
-            if address.is_private or address.is_loopback or address.is_link_local or address.is_reserved or address.is_multicast:
-                raise McpRuntimeError("远程 MCP 地址解析到受保护网络")
+            if not address.is_global or address.is_multicast:
+                raise McpRuntimeError("内网 MCP 主机需要部署管理员加入 MCP_ALLOWED_PRIVATE_HOSTS")
 
     @staticmethod
     def tool_name(server: str, tool: str) -> str:
-        return f"mcp__{server}__{tool}"[:128]
+        name = f"mcp__{server}__{tool}"
+        if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
+            return name
+        stem = re.sub(r"[^A-Za-z0-9_-]+", "_", name).rstrip("_")
+        digest = hashlib.sha256(f"{server}\0{tool}".encode()).hexdigest()[:16]
+        return f"{stem[:47]}_{digest}"
 
     @staticmethod
     def _timeout(config: dict[str, Any], key: str, default: int) -> int:

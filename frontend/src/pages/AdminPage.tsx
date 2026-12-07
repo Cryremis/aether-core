@@ -1,5 +1,6 @@
 
 // frontend/src/pages/AdminPage.tsx
+import { Link } from "react-router-dom";
 import type { CurrentUserProfile } from "../api/client";
 import { ManagementConsole } from "../components/ManagementConsole";
 import { useAppPreferences } from "../i18n";
@@ -35,6 +36,9 @@ export function AdminPage({ currentUser, onBack, scope = "all" }: AdminPageProps
             </div>
           </div>
         </div>
+        {currentUser.role === "system_admin" && <div className="preset-actions">
+          <Link className="fm-btn outline" to="/system/extensions">跨平台扩展市场</Link>
+        </div>}
         <ManagementConsole currentUser={currentUser} scope={scope} />
       </section>
     </main>

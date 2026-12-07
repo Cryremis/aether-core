@@ -50,6 +50,7 @@ export function CapabilityPreviewDialog({ target, sessionId, platformId, onClose
   const [retry, setRetry] = useState(0);
   const [fileRetry, setFileRetry] = useState(0);
   const [installing, setInstalling] = useState(false);
+  const [headers, setHeaders] = useState<Record<string, string>>({});
   const [installMessage, setInstallMessage] = useState("");
   const dialogRef = useRef<HTMLDialogElement>(null);
 
@@ -107,14 +108,18 @@ export function CapabilityPreviewDialog({ target, sessionId, platformId, onClose
     ? previewMarkdown.parse(currentFile.text.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "")) as string : "",
   [currentFile?.text, markdown, raw]);
   const versions = detail?.versions ?? [];
+  const requiredHeaders = detail?.mcp?.header_names ?? [];
+  useEffect(() => setHeaders({}), [version]);
   const author = detail?.submitter_name || extension?.submitter_name;
   const account = detail?.submitter_account || extension?.submitter_account;
   const install = async () => {
     if (!extension || !detail?.version || detail.version !== version || installing) return;
     setInstalling(true); setInstallMessage("");
     try {
-      await installExtension(extension.entry_id, platformId ? "platform" : scope, { sessionId, platformId, version });
-      setInstallMessage(`已安装 v${version}`);
+      await installExtension(extension.entry_id, platformId ? "platform" : scope, {
+        sessionId, platformId, version, ...(requiredHeaders.length ? { headers } : {}),
+      });
+      setInstallMessage(platformId ? `已设为预置 · v${version}` : `已安装 v${version}`);
       await onInstalled();
     } catch (reason) { setInstallMessage(reason instanceof Error ? reason.message : "安装失败"); }
     finally { setInstalling(false); }
@@ -129,7 +134,7 @@ export function CapabilityPreviewDialog({ target, sessionId, platformId, onClose
     <header className="market-dialog__header">
       <div className="market-dialog__heading">
         <span className="market-dialog__icon">{extension?.kind === "mcp" ? <Icons.Braces /> : <Icons.Sparkles />}</span>
-        <div><h4>{item.name}</h4><p>{skill ? sourceLabels[skill.source] ?? skill.source : `${extension!.kind === "skill" ? "Skill" : "MCP"} · ${author ?? "平台用户"}${account && account !== author ? `（${account}）` : ""}`}</p></div>
+        <div><h4>{item.name}</h4><p>{skill ? sourceLabels[skill.source] ?? skill.source : `${extension!.kind === "skill" ? "技能" : "MCP"} · ${author ?? "平台用户"}${account && account !== author ? `（${account}）` : ""}`}</p></div>
       </div>
       <button type="button" className="icon-button" aria-label="关闭详情" onClick={onClose} autoFocus><Icons.Close /></button>
     </header>
@@ -145,7 +150,7 @@ export function CapabilityPreviewDialog({ target, sessionId, platformId, onClose
       : !detail ? <div className="skill-preview__state" role="status">正在加载详情…</div>
       : detail.mcp ? <dl className="skill-preview__mcp">
         <dt>连接方式</dt><dd>{detail.mcp.transport}</dd>
-        <dt>授权</dt><dd>{detail.mcp.auth === "oauth" ? "OAuth" : "无"}</dd>
+        <dt>授权</dt><dd>{detail.mcp.auth === "oauth" ? "OAuth" : requiredHeaders.length ? "请求头" : "无"}</dd>
         {detail.mcp.hostname ? <><dt>服务器</dt><dd>{detail.mcp.hostname}</dd></> : null}
       </dl> : <div className="skill-preview__body">
         <nav className="skill-preview__files" aria-label="技能文件">
@@ -175,7 +180,13 @@ export function CapabilityPreviewDialog({ target, sessionId, platformId, onClose
           <button type="button" data-active={scope === "session"} disabled={installing} onClick={() => setScope("session")}>当前会话</button>
           <button type="button" data-active={scope === "user"} disabled={installing} onClick={() => setScope("user")}>个人空间</button>
         </div>}
-        <button type="button" className="market-install" disabled={installing || detail?.version !== version} onClick={() => void install()}>{installing ? "安装中…" : `安装 v${version}`}</button>
+        {requiredHeaders.length > 0 && <div className="preset-market-form">
+          {requiredHeaders.map((name) => <label key={name}>{name}
+            <input type="password" autoComplete="new-password" value={headers[name] || ""}
+              onChange={(event) => setHeaders({ ...headers, [name]: event.target.value })} />
+          </label>)}
+        </div>}
+        <button type="button" className="market-install" disabled={installing || detail?.version !== version || requiredHeaders.some((name) => !headers[name])} onClick={() => void install()}>{installing ? "安装中…" : platformId ? "设为预置" : `安装 v${version}`}</button>
       </div> : null}
     </footer>
   </dialog>;

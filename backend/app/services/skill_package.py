@@ -10,6 +10,7 @@ import zipfile
 from pathlib import Path, PurePosixPath
 
 from app.services.skill_loader import skill_loader, SkillValidationError
+from app.services.skill_names import skill_directory_name, skill_key
 
 _lock = threading.RLock()
 
@@ -45,12 +46,11 @@ def unpack_package(root: Path, filename: str, raw: bytes) -> list[Path]:
         loaded = skill_loader.load_bytes(raw, "upload", path_label=filename)
         if not loaded:
             raise SkillValidationError("技能文件为空")
-        import re
-        name = re.sub(r"[^a-zA-Z0-9_-]+", "-", loaded["name"]).strip("-") or "uploaded-skill"
+        name = skill_directory_name(loaded["name"])
         (root / name).mkdir()
         (root / name / "SKILL.md").write_bytes(raw)
     discovered = skill_loader.discover_uploaded_skills(root, source="upload")
-    names = [item.definition["name"] for item in discovered]
+    names = [skill_key(item.definition["name"]) for item in discovered]
     if len(names) != len(set(names)):
         raise SkillValidationError("技能包包含重名技能")
     return [item.directory for item in discovered]
@@ -67,8 +67,19 @@ def install_package(target: Path, filename: str, raw: bytes) -> None:
         installed: list[Path] = []
         moved: list[tuple[Path, Path]] = []
         try:
+            installed_by_name = {skill_key(item["name"]): Path(item["path"]).parent
+                                 for item in skill_loader.load_directory(target, source="upload")}
             for index, source in enumerate(skills):
-                destination = target / source.name
+                definition = skill_loader.load_file(source / "SKILL.md", "upload")
+                assert definition is not None
+                key = skill_key(definition["name"])
+                destination = installed_by_name.get(key)
+                if destination is None:
+                    destination = target / source.name
+                    if source == staging or destination.exists():
+                        destination = target / skill_directory_name(definition["name"])
+                    if destination.exists():
+                        raise SkillValidationError("技能目录与另一项技能重名")
                 if destination.exists():
                     backup = backups / str(index)
                     shutil.move(str(destination), str(backup))

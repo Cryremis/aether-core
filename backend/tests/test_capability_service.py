@@ -43,12 +43,21 @@ def test_mcp_scope_merge_and_browser_disable_override(tmp_path):
     assert capability_service.list_effective_mcp(session) == []
 
 
-def test_mcp_rejects_insecure_remote_and_shell_string(tmp_path):
+def test_mcp_supports_http_and_custom_headers_and_validates_protocol(tmp_path):
     initialize(tmp_path)
-    with pytest.raises(CapabilityValidationError):
-        capability_service.upsert_mcp({"name": "bad", "transport": "streamable_http", "url": "http://example.com"}, user_id=1)
-    with pytest.raises(CapabilityValidationError):
-        capability_service.upsert_mcp({"name": "bad", "transport": "stdio", "command": "node server.js"}, user_id=1)
+    config = capability_service.upsert_mcp({
+        "name": "内部文档", "transport": "http", "url": "http://example.com:8000/mcp",
+        "headers": {"X-Tenant-ID": "工程", "Authorization": "Bearer local-token"},
+    }, user_id=1)
+    assert config["transport"] == "streamable_http"
+    assert config["header_names"] == ["X-Tenant-ID", "Authorization"]
+    assert "headers" not in config
+    session = AgentSession(session_id="internal", owner_user_id=1)
+    assert capability_service.list_effective_mcp(session, include_secrets=True)[0]["headers"]["X-Tenant-ID"] == "工程"
+    with pytest.raises(CapabilityValidationError, match="HTTP"):
+        capability_service.upsert_mcp({"name": "bad", "url": "file:///tmp/invalid"}, user_id=1)
+    with pytest.raises(CapabilityValidationError, match="控制字符"):
+        capability_service.upsert_mcp({"name": "bad", "url": "http://example.com", "headers": {"X-Value": "bad\r\n"}}, user_id=1)
     with pytest.raises(CapabilityValidationError, match="环境变量名称"):
         capability_service.upsert_mcp({"name": "bad", "transport": "stdio", "command": ["node"], "env": {"--privileged": "1"}}, user_id=1)
 
@@ -107,6 +116,10 @@ def test_mcp_secrets_are_encrypted_and_never_returned(tmp_path):
     hydrated = capability_service.list_effective_mcp(session, include_secrets=True)[0]
     assert hydrated["headers"]["Authorization"] == "Bearer super-secret-token"
     secret_ref = hydrated["secret_ref"]
+    capability_service.upsert_mcp({"name": "private-docs", "url": "https://example.com/updated"}, user_id=1)
+    assert capability_service.list_effective_mcp(session, include_secrets=True)[0]["headers"] == hydrated["headers"]
+    capability_service.upsert_mcp({"name": "private-docs", "url": "http://another.example/mcp"}, user_id=1)
+    assert capability_service.list_effective_mcp(session, include_secrets=True)[0]["headers"] == {}
     assert capability_service.delete_mcp("private-docs", user_id=1)
     assert secret_store_service.get(secret_ref) == {}
 
@@ -114,7 +127,7 @@ def test_mcp_secrets_are_encrypted_and_never_returned(tmp_path):
 def test_store_rejects_mcp_credentials_and_invalid_semver(tmp_path):
     initialize(tmp_path)
     secret_artifact = b'{"name":"unsafe","transport":"streamable_http","url":"https://example.com/mcp","headers":{"Authorization":"token"}}'
-    with pytest.raises(ValueError, match="不能包含"):
+    with pytest.raises(ValueError, match="将值留空"):
         extension_store_service.publish(
             kind="mcp", name="unsafe", description="", version="1.0.0",
             submitter_user_id=1, raw_bytes=secret_artifact, filename="mcp.json",
@@ -137,3 +150,61 @@ def test_store_normalizes_standard_mcp_artifact(tmp_path):
     installed = capability_service.list_mcp(user_id=9)[0]
     assert installed["name"] == "docs"
     assert installed["transport"] == "streamable_http"
+
+
+def test_distinct_chinese_skills_keep_their_identity_and_deletion_target(tmp_path):
+    initialize(tmp_path)
+    for name in ("日报整理", "周报整理"):
+        raw = f"---\nname: {name}\ndescription: 汇总\n---\n\n内容".encode()
+        capability_service.install_skill(raw_bytes=raw, filename="SKILL.md", user_id=42)
+
+    session = AgentSession(session_id="chinese", owner_user_id=42)
+    from app.services.skill_service import skill_service
+    items = {item.name: item.capability_id for item in skill_service.list_for_session(session)}
+    assert items["日报整理"] != items["周报整理"]
+    session.disabled_capability_ids = [items["日报整理"]]
+    assert skill_service.resolve_skill(session, "日报整理") is None
+    assert skill_service.resolve_skill(session, "周报整理") is not None
+    assert capability_service.delete_skill("周报整理", user_id=42)
+    assert [item["name"] for item in capability_service.list_user_skills(user_id=42)] == ["日报整理"]
+
+
+def test_global_mcp_can_be_installed_across_platforms_with_private_install_headers(tmp_path):
+    import json
+
+    initialize(tmp_path)
+    artifact = json.dumps({"mcpServers": {"共享服务": {
+        "url": "http://example.com/mcp", "headers": {"Authorization": "", "X-Workspace": ""},
+    }}}, ensure_ascii=False).encode()
+    entry = extension_store_service.publish(
+        kind="mcp", name="共享工具", description="", version="1.0.0",
+        submitter_user_id=1, raw_bytes=artifact, filename="mcp.json", global_market=True,
+    )
+    legacy = extension_store_service.publish(kind="skill", name="历史技能", description="", version="1.0.0",
+                                             submitter_user_id=1, raw_bytes=SKILL, filename="SKILL.md")
+    assert extension_store_service.list_entries(9) == []
+    with pytest.raises(FileNotFoundError):
+        extension_store_service.inspect(legacy["entry_id"], 10)
+    with pytest.raises(PermissionError):
+        extension_store_service.publish(kind="mcp", name="普通账号发布", description="", version="1.0.0",
+                                        submitter_user_id=99, raw_bytes=artifact, filename="mcp.json", global_market=True)
+    assert extension_store_service.list_entries(10, include_global=True)[0]["entry_id"] == entry["entry_id"]
+    with pytest.raises(ValueError, match="填写 MCP 请求头"):
+        extension_store_service.install(entry["entry_id"], scope="user", identity={"user_id": 5}, platform_id=10)
+    extension_store_service.install(entry["entry_id"], scope="user", identity={"user_id": 5}, platform_id=10,
+                                    headers={"Authorization": "Bearer local-secret", "X-Workspace": "one"})
+    session = AgentSession(session_id="global", owner_user_id=5)
+    assert capability_service.list_effective_mcp(session, include_secrets=True)[0]["headers"]["X-Workspace"] == "one"
+    details = extension_store_service.inspect(entry["entry_id"], 10)
+    assert "local-secret" not in Path(details["artifact_path"]).read_text(encoding="utf-8")
+    platform = store_service.get_platform_by_key("standalone")
+    extension_store_service.install(entry["entry_id"], scope="platform", platform_key=platform["platform_key"],
+                                    platform_id=platform["platform_id"],
+                                    headers={"Authorization": "Bearer platform-secret", "X-Workspace": "test"})
+    installed = capability_service.list_platform_mcp(platform["platform_key"])[0]
+    source = {"entry_id": entry["entry_id"], "version": "1.0.0"}
+    assert installed["market_source"] == source
+    edited = capability_service.upsert_platform_mcp(platform["platform_key"], {
+        "name": "共享服务", "url": "http://example.com/updated", "description": "改为平台配置",
+    })
+    assert edited["market_source"] == {**source, "modified": True}

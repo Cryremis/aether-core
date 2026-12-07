@@ -2,12 +2,9 @@ import type { RefObject } from "react";
 
 import { AdminIcons as Icons } from "./AdminIcons";
 import type { PlatformBaselineEntryItem, PlatformItem } from "./types";
-import { PlatformMcpManager } from "./PlatformMcpManager";
 
 type BaselineManagerProps = {
   activePlatform: PlatformItem;
-  /** 是否在基线管理器顶部内嵌平台 MCP 管理（详情页已拆分为独立 tab） */
-  showMcp?: boolean;
   baselineError: string;
   totalSizeBytes: number;
   fileManagerRef: RefObject<HTMLDivElement | null>;
@@ -25,7 +22,7 @@ type BaselineManagerProps = {
   onCreateFile: () => void;
   onUploadFile: (file: File | undefined) => void;
   onUploadFolder: (files: FileList | null) => void;
-  onOpenSkillUpload: () => void;
+  onOpenSkillUpload?: () => void;
   onSelectFile: (item: PlatformBaselineEntryItem) => void;
   onDoubleClickItem: (item: PlatformBaselineEntryItem) => void;
   onContextMenu: (event: React.MouseEvent, item: PlatformBaselineEntryItem) => void;
@@ -54,7 +51,6 @@ export function BaselineManager(props: BaselineManagerProps) {
         </div>
         {props.baselineError ? <div className="baseline-error-toast">{props.baselineError}</div> : null}
       </div>
-      {props.showMcp ? <PlatformMcpManager platformId={props.activePlatform.platform_id} /> : null}
 
       <div className="file-manager-container" ref={props.fileManagerRef}>
         <div className="fm-toolbar">
@@ -95,9 +91,9 @@ export function BaselineManager(props: BaselineManagerProps) {
                 {...({ webkitdirectory: "true", directory: "" } as Record<string, string>)}
               />
             </label>
-            <button className="fm-btn outline" onClick={props.onOpenSkillUpload} title="上传技能包">
+            {props.onOpenSkillUpload && <button className="fm-btn outline" onClick={props.onOpenSkillUpload} title="上传技能包">
               <Icons.Sparkles /> <span>上传技能</span>
-            </button>
+            </button>}
           </div>
         </div>
 

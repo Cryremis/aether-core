@@ -296,7 +296,6 @@ export function AdminPanel({ role }: AdminPanelProps) {
 
               {settingsView === "baseline" ? (
                 <BaselineManager
-                  showMcp
                   activePlatform={activePlatform}
                   baselineError={baseline.error}
                   totalSizeBytes={baseline.entries.reduce((sum, item) => sum + (item.kind === "file" ? item.size ?? 0 : 0), 0)}

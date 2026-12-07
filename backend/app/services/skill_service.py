@@ -1,7 +1,7 @@
 # backend/app/services/skill_service.py
 from __future__ import annotations
 
-import re
+from html import escape
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +10,7 @@ from app.schemas.agent import SkillCard
 from app.services.session_service import session_service
 from app.services.session_types import AgentSession
 from app.services.skill_loader import skill_loader
+from app.services.skill_names import legacy_skill_key, skill_directory_name, skill_key
 from app.services.context.host_context import bounded_host_context
 
 
@@ -131,19 +132,19 @@ class SkillService:
         from app.services.market_skill_workspace import market_skill_workspace
         if market_skill_workspace.remove("session", session.workspace.workspace_id, skill_name):
             return True
-        normalized = self._slugify(skill_name)
+        normalized = skill_key(skill_name)
         isolated_root = self.session_skill_root(session)
         for item in self._load_skills_from_disk(isolated_root, source="upload"):
-            if self._slugify(item["name"]) == normalized:
+            if skill_key(item["name"]) == normalized:
                 import shutil
                 shutil.rmtree(Path(item["path"]).parent)
                 return True
         loaded_by_dir = {
-            Path(item["path"]).parent.resolve(): self._slugify(str(item.get("name") or ""))
+            Path(item["path"]).parent.resolve(): skill_key(str(item.get("name") or ""))
             for item in self._load_skills_from_disk(session.workspace.skills_dir, source="upload")
         }
         for directory in session.workspace.skills_dir.iterdir() if session.workspace.skills_dir.exists() else []:
-            if directory.is_dir() and (self._slugify(directory.name) == normalized or loaded_by_dir.get(directory.resolve()) == normalized):
+            if directory.is_dir() and (skill_key(directory.name) == normalized or loaded_by_dir.get(directory.resolve()) == normalized):
                 import shutil
                 shutil.rmtree(directory)
                 uploaded = self._load_skills_from_disk(session.workspace.skills_dir, source="upload")
@@ -187,15 +188,13 @@ class SkillService:
         }
 
     def resolve_skill(self, session: AgentSession, skill_name: str) -> dict[str, Any] | None:
-        normalized = skill_name.strip().lower()
-        for item in self._all_skill_definitions(session):
-            candidates = {
-                str(item.get("name", "")).strip().lower(),
-                self._slugify(str(item.get("name", ""))),
-            }
-            if normalized in candidates:
+        normalized = skill_key(skill_name)
+        items = self._all_skill_definitions(session)
+        for item in items:
+            if skill_key(item["name"]) == normalized:
                 return item
-        return None
+        matches = [item for item in items if item["name"].isascii() and legacy_skill_key(item["name"]) == normalized]
+        return matches[0] if len(matches) == 1 else None
 
     def inspect_skill(self, session: AgentSession, name: str, source: str, file_path: str | None) -> dict:
         from app.services.skill_preview import preview_installed
@@ -230,11 +229,11 @@ class SkillService:
             ) if not item.get("market_view"))
         except Exception:
             pass
-        platform_skill_names = {self._slugify(s.get("name", "")) for s in session.platform_skills}
+        platform_skill_names = {skill_key(s.get("name", "")) for s in session.platform_skills}
         if session.workspace is not None:
             workspace_skills = self._load_skills_from_disk(session.workspace.skills_dir, source="upload")
             workspace_skills.extend(self._load_skills_from_disk(self.session_skill_root(session), source="upload"))
-            workspace_skills = [s for s in workspace_skills if self._slugify(s.get("name", "")) not in platform_skill_names]
+            workspace_skills = [s for s in workspace_skills if skill_key(s.get("name", "")) not in platform_skill_names]
             if not readonly and workspace_skills != session.uploaded_skills:
                 session.uploaded_skills = workspace_skills
             skills.extend(workspace_skills)
@@ -245,10 +244,14 @@ class SkillService:
             skills.extend(market_skill_workspace.definitions(session.workspace))
         deduped: dict[str, dict[str, Any]] = {}
         disabled = set(session.disabled_capability_ids)
+        current_keys = {skill_key(item["name"]) for item in skills}
         for item in skills:
             materialized = item if readonly else self._ensure_materialized(session, item)
-            key = self._slugify(str(materialized.get("name", "")))
+            key = skill_key(str(materialized.get("name", "")))
+            legacy = legacy_skill_key(materialized["name"]) if materialized["name"].isascii() else None
             if key in disabled or f"skill:{key}" in disabled:
+                continue
+            if legacy and legacy not in current_keys and f"skill:{legacy}" in disabled:
                 continue
             existing = deduped.get(key)
             if existing and existing.get("source") == "platform":
@@ -328,27 +331,15 @@ class SkillService:
         if item.get("path") or session.workspace is None or not item.get("content"):
             return item
 
-        slug = self._slugify(str(item["name"]))
-        materialized_dir = session.workspace.skills_dir / slug
+        materialized_dir = session.workspace.skills_dir / skill_directory_name(item["name"])
         materialized_dir.mkdir(parents=True, exist_ok=True)
         skill_path = materialized_dir / "SKILL.md"
 
-        frontmatter_lines = [
-            "---",
-            f"name: {item['name']}",
-            f"description: {item['description']}",
-            "allowed_tools:",
-        ]
-        for tool_name in item.get("allowed_tools", []):
-            frontmatter_lines.append(f"  - {tool_name}")
-        frontmatter_lines.append("tags:")
-        for tag in item.get("tags", []):
-            frontmatter_lines.append(f"  - {tag}")
-        frontmatter_lines.append("---")
-        skill_path.write_text(
-            "\n".join(frontmatter_lines) + f"\n\n{str(item['content']).strip()}\n",
-            encoding="utf-8",
-        )
+        import yaml
+
+        metadata = yaml.safe_dump({key: item[key] for key in ("name", "description", "allowed_tools", "tags")
+                                   if key in item}, allow_unicode=True)
+        skill_path.write_text(f"---\n{metadata}---\n\n{str(item['content']).strip()}\n", encoding="utf-8")
 
         item["path"] = str(skill_path)
         item["base_dir"] = str(materialized_dir)
@@ -372,7 +363,7 @@ class SkillService:
         body = body.replace("${AETHER_SKILL_DIR}", normalized_dir)
         body = body.replace("${AETHER_WORKSPACE_ID}", session.workspace_id)
         return (
-            f"<aether_skill name=\"{skill['name']}\" source=\"{skill['source']}\">\n"
+            f"<aether_skill name=\"{escape(skill['name'])}\" source=\"{escape(skill['source'])}\">\n"
             f"Base directory for this skill: {normalized_dir}\n\n"
             f"{body}\n"
             "</aether_skill>"
@@ -401,16 +392,13 @@ class SkillService:
     def _to_card(self, item: dict[str, Any]) -> SkillCard:
         return SkillCard(
             market_entry_id=item.get("market_entry_id"),
+            capability_id=f"skill:{skill_key(item['name'])}",
             name=item["name"],
             description=item["description"],
             source=item["source"],
             allowed_tools=item.get("allowed_tools", []),
             tags=item.get("tags", []),
         )
-
-    def _slugify(self, value: str) -> str:
-        slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", value.strip()).strip("-").lower()
-        return slug or "custom-skill"
 
 
 skill_service = SkillService()

@@ -6,9 +6,11 @@ import shutil
 import uuid
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from app.core.config import settings
 from app.services.skill_loader import skill_loader
+from app.services.skill_names import display_name, skill_key
 from app.services.store import store_service
 from app.services.secret_store_service import secret_store_service
 
@@ -63,13 +65,15 @@ class CapabilityService:
         if key and market_skill_workspace.remove("user", key, name):
             return True
         root = self._root(self._principal_key(user_id=user_id, platform_id=platform_id, external_user_id=external_user_id)) / "skills"
-        normalized = self._slugify(name)
-        loaded_by_dir = {
-            Path(item["path"]).parent.resolve(): self._slugify(str(item.get("name") or ""))
-            for item in skill_loader.load_directory(root, source="user")
-        }
-        for directory in root.iterdir() if root.exists() else []:
-            if directory.is_dir() and (self._slugify(directory.name) == normalized or loaded_by_dir.get(directory.resolve()) == normalized):
+        normalized = skill_key(name)
+        skills = skill_loader.load_directory(root, source="user")
+        for item in skills:
+            if skill_key(item["name"]) == normalized:
+                shutil.rmtree(Path(item["path"]).parent)
+                return True
+        for item in skills:
+            directory = Path(item["path"]).parent
+            if skill_key(directory.name) == normalized:
                 shutil.rmtree(directory)
                 return True
         return False
@@ -86,11 +90,17 @@ class CapabilityService:
         path = self._platform_mcp_path(platform_key)
         return [self._public_mcp(item) for item in self._load_mcp_file(path)]
 
-    def upsert_platform_mcp(self, platform_key: str, config: dict[str, Any]) -> dict[str, Any]:
+    def upsert_platform_mcp(
+        self, platform_key: str, config: dict[str, Any], *, market_source: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
         path = self._platform_mcp_path(platform_key)
         current = self._load_mcp_file(path)
-        existing = next((entry for entry in current if entry["name"] == config.get("name")), None)
+        existing = next((entry for entry in current if entry["name"] == str(config.get("name") or "").strip()), None)
         item = dict(self._validate_mcp(config, existing=existing), scope="platform")
+        if market_source:
+            item["market_source"] = market_source
+        elif existing and existing.get("market_source"):
+            item["market_source"] = {**existing["market_source"], "modified": True}
         items = [entry for entry in current if entry["name"] != item["name"]]
         items.append(item)
         path.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -138,7 +148,7 @@ class CapabilityService:
     def upsert_mcp(self, config: dict[str, Any], *, user_id: int | None = None, platform_id: int | None = None, external_user_id: str | None = None) -> dict[str, Any]:
         principal = self._principal_key(user_id=user_id, platform_id=platform_id, external_user_id=external_user_id)
         current = self._list_mcp_raw(user_id=user_id, platform_id=platform_id, external_user_id=external_user_id)
-        existing = next((entry for entry in current if entry["name"] == config.get("name")), None)
+        existing = next((entry for entry in current if entry["name"] == str(config.get("name") or "").strip()), None)
         item = self._validate_mcp(config, existing=existing)
         items = [entry for entry in current if entry["name"] != item["name"]]
         items.append(item)
@@ -157,20 +167,27 @@ class CapabilityService:
         return True
 
     def _validate_mcp(self, raw: dict[str, Any], *, existing: dict[str, Any] | None = None, persist_secrets: bool = True) -> dict[str, Any]:
-        name = str(raw.get("name") or "").strip()
-        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", name):
-            raise CapabilityValidationError("MCP 名称只能包含字母、数字、下划线、点和短横线")
-        transport = str(raw.get("transport") or "").lower()
+        try:
+            name = display_name(str(raw.get("name") or ""))
+        except ValueError as exc:
+            raise CapabilityValidationError(str(exc)) from exc
+        if "/" in name:
+            raise CapabilityValidationError("MCP 名称不能包含斜线")
+        transport = str(raw.get("transport") or raw.get("type") or ("http" if raw.get("url") else "stdio")).lower()
+        if transport in {"http", "streamable-http", "streamablehttp"}:
+            transport = "streamable_http"
+        url = None
+        command = raw.get("command") or []
+        if isinstance(command, str):
+            command = [command]
         if transport not in {"stdio", "streamable_http"}:
             raise CapabilityValidationError("MCP transport 必须是 stdio 或 streamable_http")
         if transport == "stdio":
-            command = raw.get("command")
             if not isinstance(command, list) or not command or not all(isinstance(value, str) and value.strip() for value in command):
                 raise CapabilityValidationError("stdio MCP 必须提供非空 command 数组")
         else:
-            url = str(raw.get("url") or "")
-            if not re.match(r"^https://", url, re.I):
-                raise CapabilityValidationError("远程 MCP 仅允许 HTTPS URL")
+            url = str(raw.get("url") or "").strip()
+            parse_remote_mcp_url(url)
         auth = str(raw.get("auth") or "none").lower()
         if auth not in {"none", "oauth"} or (auth == "oauth" and transport != "streamable_http"):
             raise CapabilityValidationError("OAuth 仅支持远程 Streamable HTTP MCP")
@@ -178,27 +195,40 @@ class CapabilityService:
         headers = raw.get("headers") or {}
         if not isinstance(env, dict) or not isinstance(headers, dict):
             raise CapabilityValidationError("MCP env 和 headers 必须是对象")
-        if len(env) > 64 or len(headers) > 64 or any(not isinstance(k, str) or not isinstance(v, str) for k, v in {**env, **headers}.items()):
+        if len(env) > 64 or len(headers) > 64 or any(
+            not isinstance(k, str) or not isinstance(v, str)
+            for values in (env, headers) for k, v in values.items()
+        ):
             raise CapabilityValidationError("MCP 凭据格式无效或数量过多")
         if any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) for key in env):
             raise CapabilityValidationError("MCP 环境变量名称无效")
         if any(not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", key) for key in headers):
             raise CapabilityValidationError("MCP 请求头名称无效")
-        secret_ref = str((existing or {}).get("secret_ref") or raw.get("secret_ref") or "") or None
-        if persist_secrets and (env or headers or auth == "oauth"):
+        if any(any(ord(char) < 32 and char != "\t" or ord(char) == 127 for char in value)
+               for value in headers.values()):
+            raise CapabilityValidationError("MCP 请求头值不能包含换行或控制字符")
+        if len({key.lower() for key in headers}) != len(headers):
+            raise CapabilityValidationError("MCP 请求头名称不区分大小写，不能重复")
+        secret_ref = (existing or {}).get("secret_ref")
+        if persist_secrets and (secret_ref or env or headers or auth == "oauth"):
             secrets = secret_store_service.get(secret_ref)
-            if env:
-                secrets["env"] = env
-            if headers:
-                secrets["headers"] = headers
+            if existing and remote_origin(existing.get("url")) != remote_origin(url):
+                # 修改目标主机时，只有这次明确填写的请求头才能发给新地址。
+                secrets.pop("headers", None)
+            for key, values in (("env", env), ("headers", headers)):
+                if key in raw:
+                    secrets[key] = values
+            if existing and (existing.get("url") != url or auth != "oauth"):
+                secrets.pop("oauth_tokens", None)
+                secrets.pop("oauth_client", None)
             secret_ref = secret_store_service.put(secrets, secret_ref)
         return {
             "id": str((existing or {}).get("id") or raw.get("id") or f"cap_{uuid.uuid4().hex}"),
             "name": name,
             "description": str(raw.get("description") or ""),
             "transport": transport,
-            "command": raw.get("command", []),
-            "url": raw.get("url"),
+            "command": command,
+            "url": url,
             "args": raw.get("args", []),
             "auth": auth,
             "oauth_scopes": str(raw.get("oauth_scopes") or ""),
@@ -217,7 +247,8 @@ class CapabilityService:
 
     def _public_mcp(self, item: dict[str, Any]) -> dict[str, Any]:
         secrets = secret_store_service.get(item.get("secret_ref")) if item.get("secret_ref") else {}
-        public = {key: value for key, value in item.items() if key != "secret_ref"}
+        public = {key: value for key, value in item.items() if key not in {"secret_ref", "env", "headers"}}
+        public["header_names"] = list(secrets.get("headers") or {})
         public["has_secrets"] = bool(secrets.get("env") or secrets.get("headers"))
         public["oauth_connected"] = bool(secrets.get("oauth_tokens"))
         return public
@@ -247,9 +278,26 @@ class CapabilityService:
             path.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
         return items
 
-    @staticmethod
-    def _slugify(value: str) -> str:
-        return re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
+def parse_remote_mcp_url(url: str):
+    try:
+        parsed = urlsplit(url)
+        _ = parsed.port
+        if (parsed.scheme in {"http", "https"} and parsed.hostname and not parsed.username
+                and parsed.password is None and not parsed.fragment):
+            return parsed
+    except ValueError:
+        pass
+    raise CapabilityValidationError("MCP 地址必须是有效的 HTTP 或 HTTPS URL")
+
+
+def remote_origin(url: str | None) -> tuple[str, str | None, int | None] | None:
+    if not url:
+        return None
+    try:
+        parsed = parse_remote_mcp_url(url)
+    except CapabilityValidationError:
+        return None  # 已有的历史地址可能不完整，仍允许改成有效地址。
+    return parsed.scheme, parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80)
 
 
 capability_service = CapabilityService()

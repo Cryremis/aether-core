@@ -85,7 +85,7 @@ async def upload_skill(
     )
 
 
-@router.delete("/{skill_name}")
+@router.delete("/{skill_name:path}")
 def delete_skill(session_id: str, skill_name: str, auth: AuthContext = Depends(get_auth_context)) -> ApiResponse:
     session = _ensure_session_access(session_id, auth)
     if not skill_service.delete_uploaded_skill(session, skill_name):

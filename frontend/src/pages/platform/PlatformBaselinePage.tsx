@@ -1,12 +1,10 @@
-import { useMemo, useState } from "react";
+import { useMemo } from "react";
 import { createPortal } from "react-dom";
 import { useParams } from "react-router-dom";
 
 import { BaselineContextMenu } from "../../components/admin/BaselineContextMenu";
 import { BaselineManager } from "../../components/admin/BaselineManager";
 import { BaselineMoveModal } from "../../components/admin/BaselineMoveModal";
-import { SkillUploadModal } from "../../components/admin/SkillUploadModal";
-import { PlatformPresetSkills } from "../../components/admin/PlatformPresetSkills";
 import { useAppPreferences } from "../../i18n";
 import { TabPageShell, usePlatformDetail } from "./TabPageShell";
 import { usePlatformBaseline } from "./hooks";
@@ -17,7 +15,6 @@ export default function PlatformBaselinePage() {
   const platformId = Number(params.platformId);
   const { platform } = usePlatformDetail();
   const baseline = usePlatformBaseline(Number.isFinite(platformId) ? platformId : null);
-  const [presetSize, setPresetSize] = useState(0);
 
   // 面包屑解析
   const breadcrumbs = useMemo(() => {
@@ -49,7 +46,7 @@ export default function PlatformBaselinePage() {
         <BaselineManager
           activePlatform={platform}
           baselineError={baseline.error}
-          totalSizeBytes={presetSize + baseline.entries.reduce((sum, item) => sum + (item.kind === "file" ? item.size ?? 0 : 0), 0)}
+          totalSizeBytes={baseline.entries.reduce((sum, item) => sum + (item.kind === "file" ? item.size ?? 0 : 0), 0)}
           fileManagerRef={baseline.fileManagerRef}
           breadcrumbs={breadcrumbs}
           currentDirectoryChildren={currentDirectoryChildren}
@@ -65,7 +62,6 @@ export default function PlatformBaselinePage() {
           onCreateFile={() => void baseline.handleCreateFile()}
           onUploadFile={(file) => void baseline.handleUploadFile(file)}
           onUploadFolder={(files) => void baseline.handleUploadFolder(files)}
-          onOpenSkillUpload={() => { baseline.setSkillUploadError(""); baseline.setSkillUploadVisible(true); }}
           onSelectFile={(item) => void baseline.handleSelectFile(item)}
           onDoubleClickItem={baseline.handleDoubleClickItem}
           onContextMenu={baseline.handleContextMenu}
@@ -73,7 +69,6 @@ export default function PlatformBaselinePage() {
           onSaveText={() => void baseline.handleSaveText()}
           onClosePreview={() => { baseline.setSelectedPath(""); }}
         />
-        <PlatformPresetSkills platformId={platformId} onSize={setPresetSize} />
       </TabPageShell>
 
       {/* 弹窗与右键菜单挂到 body：玻璃卡的 backdrop-filter 会困住 fixed 定位的后代 */}
@@ -87,15 +82,6 @@ export default function PlatformBaselinePage() {
             onMove={() => { baseline.openMoveModal(baseline.contextMenu.item!.relative_path, "move"); }}
             onRename={() => { baseline.openMoveModal(baseline.contextMenu.item!.relative_path, "rename"); }}
             onDelete={() => { void baseline.handleDelete(baseline.contextMenu.item!.relative_path); }}
-          />
-          <SkillUploadModal
-            visible={baseline.skillUploadVisible}
-            busy={baseline.skillUploadBusy}
-            error={baseline.skillUploadError}
-            platformName={platform.display_name}
-            onClose={() => baseline.setSkillUploadVisible(false)}
-            onUpload={(file) => baseline.handleSkillUpload(file)}
-            onUploadFolder={(files) => baseline.handleSkillFolderUpload(files)}
           />
           <BaselineMoveModal
             visible={Boolean(baseline.moveState.sourcePath)}

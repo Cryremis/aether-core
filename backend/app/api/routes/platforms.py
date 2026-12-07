@@ -347,7 +347,7 @@ def get_platform_baseline(
 
 @router.get("/{platform_id}/baseline/preset-skills")
 def get_preset_skills(platform_id: int, auth: AuthContext = Depends(require_admin)) -> ApiResponse:
-    _get_managed_platform(platform_id, auth)
+    platform = _get_managed_platform(platform_id, auth)
     rows = market_skill_workspace.installations("platform", str(platform_id), include_paused=True)
     sizes = {}
     entries = []
@@ -358,6 +358,7 @@ def get_preset_skills(platform_id: int, auth: AuthContext = Depends(require_admi
                        | {"size": size})
     return ApiResponse(message="平台预置技能", data={
         "entries": entries, "total_size": sum(sizes.values()),
+        "local_entries": [item.model_dump(mode="json") for item in platform_baseline_service.list_skills(platform["platform_key"])],
     })
 
 
@@ -525,7 +526,7 @@ async def upload_platform_baseline_skill(
     )
 
 
-@router.delete("/{platform_id}/baseline/skills/{skill_name}")
+@router.delete("/{platform_id}/baseline/skills/{skill_name:path}")
 def delete_platform_baseline_skill(
     platform_id: int,
     skill_name: str,

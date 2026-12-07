@@ -29,7 +29,8 @@ const PlatformTutorialPage = lazy(() => import("./pages/platform/PlatformTutoria
 const PlatformLlmPage = lazy(() => import("./pages/platform/PlatformLlmPage"));
 const PlatformPromptPage = lazy(() => import("./pages/platform/PlatformPromptPage"));
 const PlatformBaselinePage = lazy(() => import("./pages/platform/PlatformBaselinePage"));
-const PlatformMcpPage = lazy(() => import("./pages/platform/PlatformMcpPage"));
+const PlatformPresetsPage = lazy(() => import("./pages/platform/PlatformPresetsPage"));
+const GlobalExtensionMarketPage = lazy(() => import("./pages/GlobalExtensionMarketPage"));
 const PlatformImagePage = lazy(() => import("./pages/platform/PlatformImagePage"));
 const PlatformProxyPage = lazy(() => import("./pages/platform/PlatformProxyPage"));
 const PlatformRuntimePage = lazy(() => import("./pages/platform/PlatformRuntimePage"));
@@ -431,7 +432,8 @@ export default function App() {
               <Route path="llm" element={<Suspense fallback={<TabPageFallback />}><PlatformLlmPage /></Suspense>} />
               <Route path="prompt" element={<Suspense fallback={<TabPageFallback />}><PlatformPromptPage /></Suspense>} />
               <Route path="baseline" element={<Suspense fallback={<TabPageFallback />}><PlatformBaselinePage /></Suspense>} />
-              <Route path="mcp" element={<Suspense fallback={<TabPageFallback />}><PlatformMcpPage /></Suspense>} />
+              <Route path="presets" element={<Suspense fallback={<TabPageFallback />}><PlatformPresetsPage /></Suspense>} />
+              <Route path="mcp" element={<Navigate to="../presets" replace />} />
               <Route path="image" element={<Suspense fallback={<TabPageFallback />}><PlatformImagePage /></Suspense>} />
               <Route path="proxy" element={<Suspense fallback={<TabPageFallback />}><PlatformProxyPage /></Suspense>} />
               <Route path="runtime" element={<Suspense fallback={<TabPageFallback />}><PlatformRuntimePage /></Suspense>} />
@@ -445,6 +447,8 @@ export default function App() {
               path="/system"
               element={authed && currentUser?.can_manage_system ? <AdminPage currentUser={currentUser} scope="system" /> : authed ? <Navigate to="/platforms" replace /> : <Navigate to="/" replace />}
             />
+            <Route path="/system/extensions" element={authed && currentUser?.role === "system_admin"
+              ? <GlobalExtensionMarketPage /> : <Navigate to="/" replace />} />
             <Route path="/admin" element={<Navigate to="/platforms" replace />} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
