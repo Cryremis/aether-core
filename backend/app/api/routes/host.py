@@ -21,7 +21,7 @@ from app.schemas.host import (
     HostToolCatalogReplaceRequest,
 )
 from app.schemas.agent import AgentEvent
-from app.services.agent_run_service import agent_run_service
+from app.services.agent_run_service import AgentRunBusy, agent_run_service
 from app.services.host_control_service import host_control_service
 from app.services.session_service import session_service
 from app.services.session_inspection import inspect_context, inspect_tools
@@ -493,6 +493,8 @@ async def cancel_host_run(
 ) -> ApiResponse:
     try:
         result = await host_control_service.cancel_run(platform=platform, run_id=run_id)
+    except AgentRunBusy as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except LookupError as exc:
         raise HTTPException(status_code=404, detail="运行不存在") from exc
     return ApiResponse(message="运行取消请求已提交", data=result)

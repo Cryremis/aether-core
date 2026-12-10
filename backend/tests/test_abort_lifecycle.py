@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 
 import httpx
 import pytest
@@ -9,10 +10,128 @@ from fastapi import FastAPI
 from app.api.routes import agent
 from app.api.deps import get_auth_context
 from app.services.agent_run_service import AgentRunService
+from app.services.durable_io import durable_io
 from app.services.runtime_state import runtime_state_service
 from app.services.session_service import session_service
 from app.services.store import store_service
 from test_agent_engine import initialize_store
+
+
+def test_abort_during_final_checkpoint_still_finishes_run_and_unlocks_session(tmp_path, monkeypatch):
+    initialize_store(tmp_path)
+    session = session_service.get_or_create("abort-final-checkpoint")
+
+    async def scenario():
+        from app.runtime.engine import agent_engine
+        from app.runtime.event_protocol import make_event
+
+        entered, checkpoint = asyncio.Event(), asyncio.Event()
+        release = threading.Event()
+        real_persist = session_service.persist_async
+        persists = 0
+
+        async def stream(current, message, *, run_id, **kwargs):
+            if message == "继续":
+                yield make_event(current, "completed", subtype="success")
+                return
+            context = current.begin_run(run_id)
+            yield make_event(current, "content_delta", delta="已收到的内容")
+            entered.set()
+            await context.abort_event.wait()
+            yield make_event(current, "aborted", partial_content="已收到的内容")
+            yield make_event(current, "completed", subtype="aborted")
+
+        async def persist(current):
+            nonlocal persists
+            persists += 1
+            if persists == 2:
+                checkpoint.set()
+                assert await durable_io(release.wait, 5)
+            await real_persist(current)
+
+        monkeypatch.setattr(agent_engine, "stream_chat", stream)
+        monkeypatch.setattr(session_service, "persist_async", persist)
+        service = AgentRunService()
+        service._ABORT_GRACE_SECONDS = 0.05
+        run_id = await service.start_chat_run(session, "执行")
+        worker = service._runs[run_id].task
+        await asyncio.wait_for(entered.wait(), 2)
+
+        async def wait_for_force_cancel():
+            while not worker.cancelling():
+                await asyncio.sleep(0.005)
+
+        stopping = asyncio.create_task(service.abort_session(session))
+        try:
+            await asyncio.wait_for(checkpoint.wait(), 2)
+            await asyncio.wait_for(wait_for_force_cancel(), 2)
+            worker.cancel()
+            assert store_service.get_agent_run(run_id)["status"] == "running"
+        finally:
+            release.set()
+        assert (await asyncio.wait_for(stopping, 2))["status"] == "stopped"
+        run = store_service.get_agent_run(run_id)
+        assert run["status"] == "cancelled" and run["finished_at"]
+        assert [event["type"] for event in store_service.list_agent_run_events(run_id)].count("completed") == 1
+        assert session.messages[-1]["blocks"][0]["content"] == "已收到的内容"
+        next_run = await service.start_chat_run(session, "继续")
+        assert (await asyncio.wait_for(service.wait_for_run(next_run), 2))["status"] == "completed"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("recovery", ["new_message", "maintenance"])
+def test_locally_failed_finish_retries_terminal_state(tmp_path, monkeypatch, recovery):
+    initialize_store(tmp_path)
+    session = session_service.get_or_create(f"finish-retry-{recovery}")
+
+    async def scenario():
+        from app.runtime.engine import agent_engine
+        from app.runtime.event_protocol import make_event
+
+        service = AgentRunService()
+        real_publish = service._publish
+        real_fail = store_service.fail_agent_run
+        attempts = 0
+
+        async def stream(current, message, **kwargs):
+            yield make_event(current, "completed", subtype="success")
+
+        async def publish(run_id, event, **kwargs):
+            if event.type == "completed" and attempts == 0:
+                raise OSError("terminal event unavailable")
+            return await real_publish(run_id, event, **kwargs)
+
+        def fail(run_id, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise OSError("database temporarily unavailable")
+            return real_fail(run_id, **kwargs)
+
+        monkeypatch.setattr(agent_engine, "stream_chat", stream)
+        monkeypatch.setattr(service, "_publish", publish)
+        monkeypatch.setattr(store_service, "fail_agent_run", fail)
+        first_run = await service.start_chat_run(session, "第一次")
+        assert (await service.wait_for_run(first_run))["status"] == "running"
+        assert service.get_session_run_id(session.session_id) is None
+
+        if recovery == "maintenance":
+            await service.start_background_tasks()
+            try:
+                async def wait_for_recovery():
+                    while store_service.get_agent_run(first_run)["status"] == "running":
+                        await asyncio.sleep(0.005)
+
+                await asyncio.wait_for(wait_for_recovery(), 2)
+            finally:
+                await service.stop_background_tasks()
+        next_run = await service.start_chat_run(session, "下一条")
+        assert (await service.wait_for_run(next_run))["status"] == "completed"
+        assert store_service.get_agent_run(first_run)["status"] == "failed"
+        assert [event["type"] for event in store_service.list_agent_run_events(first_run)] == ["error", "completed"]
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("partial", [False, True])

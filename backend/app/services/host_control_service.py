@@ -262,7 +262,7 @@ class HostControlService:
         if str(run.get("status")) not in {"queued", "running", "waiting_input"}:
             return {"run_id": run_id, "status": str(run.get("status"))}
         session = session_service.get_or_create(str(run["session_id"]))
-        result = await agent_run_service.abort_session(session)
+        result = await agent_run_service.abort_session(session, expected_run_id=run_id)
         return {
             "run_id": run_id,
             "status": result.get("status") or str(run.get("status")),

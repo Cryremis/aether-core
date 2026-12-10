@@ -66,6 +66,7 @@ class AgentRunService:
         self._lock = asyncio.Lock()
         self._publish_locks = WeakValueDictionary()
         self._resume_admissions: dict[str, asyncio.Event] = {}
+        self._pending_run_failures: dict[str, tuple[str, str]] = {}
         self._view_lock = threading.Lock()
         self._waiting_input_sweeper_task: asyncio.Task[None] | None = None
 
@@ -125,6 +126,9 @@ class AgentRunService:
                     self.expire_waiting_inputs_once()
             except Exception:
                 logger.exception("Failed to sweep waiting agent runs")
+            if not lifecycle_service.draining:
+                for run_id in tuple(self._pending_run_failures):
+                    await self._retry_run_failure(run_id)
             if settings.agent_run_event_retention_seconds:
                 try:
                     for _ in range(RUN_EVENT_PRUNE_BATCHES_PER_SWEEP):
@@ -134,6 +138,23 @@ class AgentRunService:
                 except Exception:
                     logger.exception("Failed to prune expired agent run events")
             await asyncio.sleep(settings.agent_waiting_input_sweep_interval_seconds)
+
+    async def _record_run_failure(self, run_id: str, *, message: str, interrupt_point: str) -> None:
+        # 仅记录本进程已知停止执行的 run；其他进程的运行不能由内存是否存在判定。
+        self._pending_run_failures[run_id] = (message, interrupt_point)
+        await self._retry_run_failure(run_id)
+
+    async def _retry_run_failure(self, run_id: str) -> None:
+        failure = self._pending_run_failures.get(run_id)
+        if failure is None:
+            return
+        message, interrupt_point = failure
+        try:
+            await durable_io(store_service.fail_agent_run, run_id, message=message, interrupt_point=interrupt_point)
+        except Exception:
+            logger.exception("Failed to close agent run %s in database, scheduled for retry", run_id)
+        else:
+            self._pending_run_failures.pop(run_id, None)
 
     @lifecycle_service.admitted("run_admission")
     async def start_chat_run(
@@ -158,7 +179,11 @@ class AgentRunService:
             if existing_run_id and existing_run_id in self._runs:
                 raise AgentRunBusy("当前会话已有执行中的任务，请等待当前任务结束后再继续。")
             # 内存状态只覆盖当前进程；数据库状态是跨进程、跨重启的最终并发护栏。
-            if store_service.get_active_agent_run_for_session(session.session_id) is not None:
+            active = store_service.get_active_agent_run_for_session(session.session_id)
+            if active is not None and active["run_id"] in self._pending_run_failures:
+                await self._retry_run_failure(active["run_id"])
+                active = store_service.get_active_agent_run_for_session(session.session_id)
+            if active is not None:
                 raise AgentRunBusy("当前会话已有执行中的任务，请等待当前任务结束后再继续。")
             if before_admission is not None:
                 before_admission()
@@ -180,8 +205,6 @@ class AgentRunService:
                 },
                 idempotency_key=idempotency_key,
             )
-            if session.conversation_id:
-                store_service.set_conversation_last_run(session.conversation_id, run_id)
             session.active_run_view = {
                 "run_id": run_id,
                 "session_id": session.session_id,
@@ -198,12 +221,15 @@ class AgentRunService:
                 },
             }
             try:
+                if session.conversation_id:
+                    store_service.set_conversation_last_run(session.conversation_id, run_id)
                 if on_admitted is not None:
                     on_admitted(run_id, 0)
                 await session_service.persist_async(session)
             except (Exception, asyncio.CancelledError):
                 session.active_run_view = None
-                await durable_io(store_service.fail_agent_run, run_id, message="启动前会话持久化失败")
+                await finish_on_cancel(self._record_run_failure(run_id, message="启动前会话持久化失败",
+                                                                interrupt_point="run_start_persist_failed"))
                 raise
 
             task = lifecycle_service.create_task(
@@ -248,7 +274,7 @@ class AgentRunService:
             run_id = str(active_run["run_id"])
             closing = self._runs.get(run_id)
             if closing is not None:
-                await asyncio.shield(closing.task)
+                await asyncio.wait({closing.task})
             admission = None
             try:
                 async with self._lock:
@@ -434,7 +460,7 @@ class AgentRunService:
     async def wait_for_run(self, run_id: str) -> dict[str, Any]:
         state = self._runs.get(run_id)
         if state is not None and state.task is not None and not state.task.done():
-            await state.task
+            await asyncio.wait({state.task})
         return self.get_run_view(run_id) or {}
 
     @staticmethod
@@ -448,9 +474,13 @@ class AgentRunService:
         # 超时现在原子关闭 run；只兼容仍标记为 active 的历史记录。
         return subtype == "timeout" and status in store_service.ACTIVE_AGENT_RUN_STATUSES
 
-    async def abort_session(self, session: AgentSession) -> dict[str, Any]:
+    async def abort_session(self, session: AgentSession, *, expected_run_id: str | None = None) -> dict[str, Any]:
         """复用上游取消流程，在确认收尾后返回清单和提问状态。"""
         active = store_service.get_active_agent_run_for_session(session.session_id)
+        run_id = str(active["run_id"]) if active is not None else self._session_runs.get(session.session_id)
+        if expected_run_id is not None and expected_run_id != run_id:
+            target = store_service.get_agent_run(expected_run_id)
+            return {"success": True, "run_id": expected_run_id, "status": target["status"] if target else "failed"}
         if active is not None and active["status"] == "waiting_input":
             waiting_run_id = str(active["run_id"])
             cancelled = store_service.cancel_orphan_agent_run(waiting_run_id, waiting_only=True)
@@ -464,21 +494,25 @@ class AgentRunService:
             admission = self._resume_admissions.get(str(active["run_id"]))
             if admission is not None:
                 await admission.wait()
-        run_id = self._session_runs.get(session.session_id)
         state = self._runs.get(run_id) if run_id else None
         if state is not None:
             # 首次调度前不能直接取消，否则执行协程没有机会进入 finally。
             await asyncio.sleep(0)
             result = await self.cancel_run(session, run_id, grace_seconds=self._ABORT_GRACE_SECONDS)
-            if not state.task.done():
-                raise RuntimeError("停止尚未完成，请稍后重试；当前运行仍被保留。")
-            await state.task
+            if not state.task.done() or result.get("status") in store_service.ACTIVE_AGENT_RUN_STATUSES:
+                raise AgentRunBusy("停止尚未完成，请稍后重试；当前运行仍被保留。")
             if result.get("status") not in {"cancelled", "completed"}:
                 raise RuntimeError("运行收尾失败，请检查会话状态后重试。")
         else:
+            if run_id in self._pending_run_failures:
+                await self._retry_run_failure(run_id)
             active = store_service.get_active_agent_run_for_session(session.session_id)
+            if active is not None and active["run_id"] != run_id:
+                # 等待旧 run 收尾期间可能已有新消息，停止请求不得落到新 run 上。
+                target = store_service.get_agent_run(run_id) if run_id else None
+                return {"success": True, "run_id": run_id, "status": target["status"] if target else "stopped"}
             if active is not None and active["status"] != "waiting_input":
-                raise RuntimeError("当前运行不在此进程中，无法确认停止，请稍后重试。")
+                raise AgentRunBusy("当前运行不在此进程中，无法确认停止，请稍后重试。")
             runtime_state_service.settle_stopped_run(session)
             if active is not None:
                 run_id = str(active["run_id"])
@@ -514,19 +548,13 @@ class AgentRunService:
         if isinstance(tool_task, asyncio.Future) and not tool_task.done():
             tool_task.cancel()
 
-        try:
-            await asyncio.wait_for(asyncio.shield(state.task), timeout=grace_seconds)
-        except asyncio.TimeoutError:
+        done, _ = await asyncio.wait({state.task}, timeout=grace_seconds)
+        if not done:
             if not state.task.cancelling():
                 state.task.cancel()
-            try:
-                await asyncio.wait_for(asyncio.shield(state.task), timeout=1.0)
-            except asyncio.CancelledError:
-                pass
-            except asyncio.TimeoutError:
-                logger.exception("Agent run %s did not finish after forced cancellation", run_id)
-        except asyncio.CancelledError:
-            pass
+            done, _ = await asyncio.wait({state.task}, timeout=1.0)
+            if not done:
+                logger.warning("Agent run %s did not finish after forced cancellation", run_id)
         return self.get_run_view(run_id) or {"run_id": run_id, "status": "failed"}
 
     def request_cancel(self, session: AgentSession) -> str | None:
@@ -588,6 +616,7 @@ class AgentRunService:
         emit_started: bool = False,
     ) -> None:
         terminal_event = None
+        final_notice = None
         try:
             if emit_started:
                 await self._publish(run_id, make_event(session, "run_started", run_id=run_id))
@@ -607,88 +636,78 @@ class AgentRunService:
                     continue
                 await self._publish(run_id, event, session=session)
         except asyncio.CancelledError:
-            aborted_event = make_event(
-                session,
-                "aborted",
-                partial_content=session.get_partial_content(run_id),
+            final_notice = make_event(
+                session, "aborted", partial_content=session.get_partial_content(run_id),
                 interrupt_point="run_task_cancelled",
             )
-            await self._publish(run_id, aborted_event, session=session)
-            completed_event = make_event(
-                session,
-                "completed",
-                elapsed_ms=self._active_elapsed_ms(session),
-                subtype="aborted",
-            )
-            terminal_event = completed_event
+            terminal_event = make_event(session, "completed", elapsed_ms=self._active_elapsed_ms(session),
+                                        subtype="aborted")
         except Exception as exc:  # noqa: BLE001
             logger.exception("Agent run %s failed after recovery", run_id)
-            error_event = make_event(
-                session,
-                "error",
-                message=public_run_error(),
-                error_code=public_run_error_code(exc),
-                error_id=run_id,
-            )
-            await self._publish(run_id, error_event, session=session)
-            completed_event = make_event(
-                session,
-                "completed",
-                elapsed_ms=self._active_elapsed_ms(session),
-                subtype="error",
-                error_code=public_run_error_code(exc),
-            )
-            terminal_event = completed_event
+            error_code = public_run_error_code(exc)
+            final_notice = make_event(session, "error", message=public_run_error(), error_code=error_code, error_id=run_id)
+            terminal_event = make_event(session, "completed", elapsed_ms=self._active_elapsed_ms(session),
+                                        subtype="error", error_code=error_code)
         finally:
-            try:
-                if terminal_event is None:
-                    terminal_event = make_event(session, "completed", elapsed_ms=self._active_elapsed_ms(session), subtype="error_cleanup")
-                if self._status_for_event(terminal_event) == "cancelled":
-                    try:
-                        board, elicitation = runtime_state_service.settle_stopped_run(session)
-                        await self._publish(run_id, make_event(session, "workboard_updated", snapshot=board.model_dump(mode="json")))
-                        await self._publish(run_id, make_event(session, "ask_cancelled", snapshot=elicitation.model_dump(mode="json")))
-                    except Exception:
-                        logger.exception("Failed to settle runtime state for agent run %s", run_id)
-                        terminal_event = make_event(session, "completed", elapsed_ms=self._active_elapsed_ms(session), subtype="error_cleanup")
-                # 保留上游的异常隔离，记录/持久化失败不能阻止运行锁的释放。
-                finalize_replay = False
-                try:
-                    from app.services.context.history_store import history_store
-                    history_store.recover_attempts(session, include_run_id=run_id)
-                    if self._status_for_event(terminal_event) in {"failed", "cancelled", "timed_out"}:
-                        self._persist_aborted_projection(session, run_id)
-                    self._finalize_transcript(session)
-                    finalize_replay = True
-                except Exception:
-                    logger.exception("Failed to finalize transcript for agent run %s", run_id)
-                session.finish_run(run_id)
-                try:
-                    await session_service.persist_async(session)
-                except Exception:
-                    logger.exception("Failed to persist session after agent run %s", run_id)
-                    finalize_replay = False
-                    terminal_event = make_event(session, "completed", elapsed_ms=0, subtype="error_cleanup")
-                if self._status_for_event(terminal_event) in {"failed", "cancelled", "timed_out"}:
-                    from app.services.subagent_service import subagent_service
+            # 单次写入完成后仍可能向调用方抛出取消，必须保护从保存会话到关闭运行的整个过程。
+            await finish_on_cancel(self._finalize_run(run_id, session, terminal_event, final_notice))
 
-                    try:
-                        await asyncio.wait_for(subagent_service.cancel_for_parent_run(run_id, session.session_id), timeout=5.0)
-                    except Exception:
-                        logger.exception("Failed to cancel subagents for parent agent run %s", run_id)
+    async def _finalize_run(
+        self, run_id: str, session: AgentSession, terminal_event: AgentEvent | None, final_notice: AgentEvent | None,
+    ) -> None:
+        try:
+            if final_notice is not None:
                 try:
-                    await self._publish(run_id, terminal_event, finalize_replay=finalize_replay)
+                    await self._publish(run_id, final_notice, session=session)
                 except Exception:
-                    logger.exception("Failed to publish terminal event for agent run %s", run_id)
-                    try:
-                        store_service.fail_agent_run(run_id, message="任务终态发布失败，已自动收敛为 failed",
-                                                    interrupt_point="terminal_publish_failed")
-                    except Exception:
-                        logger.exception("Failed to finalize agent run %s in database", run_id)
-            finally:
-                if (session.active_run_view or {}).get("run_id") == run_id:
-                    session.active_run_view = None
-                await self._close_run(run_id, session.session_id)
+                    logger.exception("Failed to publish final notice for agent run %s", run_id)
+            if terminal_event is None:
+                terminal_event = make_event(session, "completed", elapsed_ms=self._active_elapsed_ms(session), subtype="error_cleanup")
+            if self._status_for_event(terminal_event) == "cancelled":
+                try:
+                    board, elicitation = runtime_state_service.settle_stopped_run(session)
+                    await self._publish(run_id, make_event(session, "workboard_updated", snapshot=board.model_dump(mode="json")))
+                    await self._publish(run_id, make_event(session, "ask_cancelled", snapshot=elicitation.model_dump(mode="json")))
+                except Exception:
+                    logger.exception("Failed to settle runtime state for agent run %s", run_id)
+                    terminal_event = make_event(session, "completed", elapsed_ms=self._active_elapsed_ms(session), subtype="error_cleanup")
+            # 保留上游的异常隔离，记录/持久化失败不能阻止运行锁的释放。
+            finalize_replay = False
+            try:
+                from app.services.context.history_store import history_store
+                history_store.recover_attempts(session, include_run_id=run_id)
+                if self._status_for_event(terminal_event) in {"failed", "cancelled", "timed_out"}:
+                    self._persist_aborted_projection(session, run_id)
+                self._finalize_transcript(session)
+                finalize_replay = True
+            except Exception:
+                logger.exception("Failed to finalize transcript for agent run %s", run_id)
+            session.finish_run(run_id)
+            try:
+                await session_service.persist_async(session)
+            except Exception:
+                logger.exception("Failed to persist session after agent run %s", run_id)
+                finalize_replay = False
+                terminal_event = make_event(session, "completed", elapsed_ms=0, subtype="error_cleanup")
+            if self._status_for_event(terminal_event) in {"failed", "cancelled", "timed_out"}:
+                from app.services.subagent_service import subagent_service
+
+                try:
+                    await asyncio.wait_for(subagent_service.cancel_for_parent_run(run_id, session.session_id), timeout=5.0)
+                except Exception:
+                    logger.exception("Failed to cancel subagents for parent agent run %s", run_id)
+            try:
+                await self._publish(run_id, terminal_event, finalize_replay=finalize_replay)
+            except Exception:
+                logger.exception("Failed to publish terminal event for agent run %s", run_id)
+                # 已拿到 seq 的终态已经落盘，不能误伤随后恢复的提问。
+                if terminal_event.seq is None:
+                    await self._record_run_failure(run_id, message="任务终态发布失败，请重试",
+                                                   interrupt_point="terminal_publish_failed")
+        finally:
+            if (session.active_run_view or {}).get("run_id") == run_id:
+                session.active_run_view = None
+            await self._close_run(run_id, session.session_id)
 
     _ENVELOPE_FIELDS = ("protocol_version", "turn_id", "step_id", "attempt_id", "message_id", "part_id", "context_epoch_id", "continuation_of")
 

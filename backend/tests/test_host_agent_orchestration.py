@@ -41,6 +41,41 @@ def create_platform(platform_key: str = "host-control") -> dict:
     )
 
 
+def test_host_cancel_targets_requested_run_and_reports_unowned_active_run_as_conflict(tmp_path, monkeypatch):
+    initialize_isolated_runtime(tmp_path)
+    platform = create_platform()
+    conversation = store_service.create_conversation(
+        session_id="cancel_target", title="Cancel target", host_name="Host",
+        platform_id=platform["platform_id"], external_user_id="test",
+    )
+    session = session_service.get_or_create(conversation["session_id"])
+    store_service.create_agent_run(
+        run_id="run_before", session_id=session.session_id, conversation_id=conversation["conversation_id"],
+    )
+    get_session = session_service.get_or_create
+
+    def switch_run(session_id):
+        if store_service.get_agent_run("run_after") is None:
+            store_service.fail_agent_run("run_before", message="previous run closed")
+            store_service.create_agent_run(
+                run_id="run_after", session_id=session_id, conversation_id=conversation["conversation_id"],
+            )
+        return get_session(session_id)
+
+    monkeypatch.setattr(session_service, "get_or_create", switch_run)
+    client = TestClient(app)
+    headers = {"X-Aether-Platform-Secret": platform["host_secret"]}
+    old = client.post("/api/v1/host/runs/run_before/cancel", headers=headers)
+    assert old.status_code == 200
+    assert old.json()["data"] == {"run_id": "run_before", "status": "failed"}
+
+    current = client.post("/api/v1/host/runs/run_after/cancel", headers=headers)
+    assert current.status_code == 409
+    assert "不在此进程" in current.json()["detail"]
+    assert store_service.get_agent_run("run_after")["status"] == "running"
+    assert not store_service.list_agent_run_events("run_after")
+
+
 def test_host_conversation_lifecycle_supports_hidden_creation_and_soft_delete(tmp_path):
     initialize_isolated_runtime(tmp_path)
     platform = create_platform()

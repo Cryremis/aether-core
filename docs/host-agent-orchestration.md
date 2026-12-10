@@ -140,6 +140,8 @@ GET  /api/v1/host/conversations/{conversation_id}/assistant-messages
 2. `response_mode=poll`：返回 `202`，宿主轮询 run。
 3. `response_mode=webhook`：返回 `202`，AetherCore 通过签名 Webhook 推送终态。
 
+取消请求仅作用于路径中的 `run_id`。如果服务还在收尾，或当前进程无法确认停止，接口返回 `409`。宿主可以查询该运行的最新状态，仍需要停止时使用同一个 `run_id` 重试。
+
 SSE 响应必须带事件 ID：
 
 ```text
