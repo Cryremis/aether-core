@@ -4,13 +4,14 @@ import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
 
 from app.api.deps import AuthContext, can_access_embedded_conversation, get_auth_context
 from app.core.model_errors import public_run_error
 from app.schemas.common import ApiResponse
 from app.schemas.agent import AgentChatRequest, AgentElicitationResponseRequest, AgentEvent
 from app.schemas.session import TimelineEditRequest, TimelineForkRequest, TimelineRerunRequest
-from app.services.agent_run_service import AgentRunBusy, ElicitationResumeConflict, agent_run_service
+from app.services.agent_run_service import AgentRunBusy, AgentRunCapacity, ElicitationResumeConflict, agent_run_service
 from app.services.context.message_adapter import context_message_adapter
 from app.services.runtime_state import runtime_state_service
 from app.services.session_service import session_service
@@ -147,13 +148,39 @@ def effective_tools(session_id: str, auth: AuthContext = Depends(get_auth_contex
 
 
 @router.get("/{session_id}/context/diagnostics")
-async def context_diagnostics(session_id: str, limit: int = Query(50, ge=1, le=100),
+def context_diagnostics(session_id: str, limit: int = Query(50, ge=1, le=100),
                               before: int | None = Query(None, ge=1),
                               auth: AuthContext = Depends(get_auth_context)) -> dict:
     _ensure_session_access(session_id, auth)
     from app.services.context.history_store import history_store
     return history_store.diagnostics(session_id, limit=limit, before=before)
 
+
+@router.get("/{session_id}/inference/telemetry")
+def inference_telemetry(session_id: str, limit: int = Query(250, ge=1, le=500),
+                        before: int | None = Query(None, ge=1),
+                        include_summary: bool = False,
+                        auth: AuthContext = Depends(get_auth_context)) -> ApiResponse:
+    session = _ensure_session_access(session_id, auth)
+    from app.services.context.history_store import history_store
+    data = history_store.inference_attempts(session_id, limit=limit, before=before)
+    data["cache_friendly_prompt_mode"] = session.uses_cache_friendly_prompt()
+    if include_summary:
+        data["cohorts"] = history_store.inference_summary(session_id)
+    return ApiResponse(data=data)
+
+
+class InferenceModeRequest(BaseModel):
+    cache_friendly_prompt_mode: bool | None
+
+
+@router.put("/{session_id}/inference/mode")
+async def update_inference_mode(session_id: str, update: InferenceModeRequest,
+                                auth: AuthContext = Depends(get_auth_context)) -> ApiResponse:
+    session = await asyncio.to_thread(_ensure_session_access, session_id, auth)
+    session.cache_friendly_prompt_mode = update.cache_friendly_prompt_mode
+    await session_service.persist_async(session)
+    return ApiResponse(data={"cache_friendly_prompt_mode": session.uses_cache_friendly_prompt()})
 
 @router.post("/chat")
 async def chat(request: AgentChatRequest, auth: AuthContext = Depends(get_auth_context)) -> StreamingResponse:
@@ -180,6 +207,8 @@ async def chat(request: AgentChatRequest, auth: AuthContext = Depends(get_auth_c
             client_message_id=request.client_message_id, reasoning_effort=request.reasoning_effort,
             emit_started=True, before_admission=apply_capabilities,
         )
+    except AgentRunCapacity as exc:
+        raise HTTPException(status_code=429, detail=str(exc), headers={"Retry-After": "1"}) from exc
     except AgentRunBusy as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return _run_stream(session, run_id, 0)
@@ -297,6 +326,8 @@ async def respond_to_elicitation(
             session, resume_message, request_id=request_id, client_message_id=request.client_message_id,
             blocking=resolved.blocking, before_admission=verify_pending, on_admitted=commit_answer,
         ))
+    except AgentRunCapacity as exc:
+        raise HTTPException(status_code=429, detail=str(exc), headers={"Retry-After": "1"}) from exc
     except AgentRunBusy as exc:
         duplicate = replay_answer(agent_run_service.get_answerable_elicitation(session))
         if duplicate is not None:

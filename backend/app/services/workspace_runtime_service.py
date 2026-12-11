@@ -61,6 +61,7 @@ class WorkspaceRuntimeService:
         self._running_commands: defaultdict[str, int] = defaultdict(int)
         self._gc_task: asyncio.Task[None] | None = None
         self._host_dns_servers_cache: tuple[str, ...] | None = None
+        self._host_dns_lock = asyncio.Lock()
 
     async def start_background_tasks(self) -> None:
         if self._gc_task and not self._gc_task.done():
@@ -384,6 +385,7 @@ class WorkspaceRuntimeService:
             marker.unlink(missing_ok=True)
             pending.unlink(missing_ok=True)
         now = self._now()
+        await self._prime_windows_dns()
         recreate_reason = self._detect_runtime_recreate_reason(current, now, workspace)
         if current.get("status") == "running" and recreate_reason is None:
             return {
@@ -467,8 +469,10 @@ class WorkspaceRuntimeService:
         idle_expires_at = self._to_iso(self._now() + timedelta(seconds=settings.sandbox_runtime_idle_ttl_seconds))
         container_name = self._build_container_name(workspace.workspace_id, generation)
         skill_views = market_skill_workspace.views(workspace)
-        run_args = self._build_run_args(workspace, container_name, runtime_image, proxy_config, skill_views=skill_views)
-        metadata = {"runtime_spec": self._build_runtime_spec(runtime_image, workspace, skill_views=skill_views)}
+        run_args = await asyncio.to_thread(self._build_run_args, workspace, container_name, runtime_image,
+                                           proxy_config, skill_views=skill_views)
+        metadata = {"runtime_spec": await asyncio.to_thread(self._build_runtime_spec, runtime_image,
+                                                            workspace, skill_views=skill_views)}
         runtime = store_service.upsert_workspace_runtime(
             workspace_id=workspace.workspace_id,
             owner_session_id=workspace.owner_session_id,
@@ -529,7 +533,7 @@ class WorkspaceRuntimeService:
                 restart_count=0,
                 workspace_root=str(workspace.root),
                 home_root=str(workspace.home_dir),
-                metadata=self._build_runtime_metadata(runtime_image, workspace),
+                metadata=await asyncio.to_thread(self._build_runtime_metadata, runtime_image, workspace),
             )
             raise RuntimeStartError(
                 workspace_id=workspace.workspace_id,
@@ -604,7 +608,7 @@ class WorkspaceRuntimeService:
                 restart_count=0,
                 workspace_root=str(workspace.root),
                 home_root=str(workspace.home_dir),
-                metadata=self._build_runtime_metadata(runtime_image, workspace),
+                metadata=await asyncio.to_thread(self._build_runtime_metadata, runtime_image, workspace),
             )
             raise RuntimeStartError(
                 workspace_id=workspace.workspace_id,
@@ -708,7 +712,8 @@ class WorkspaceRuntimeService:
             restart_count=int(runtime.get("restart_count") or 0),
             workspace_root=str(workspace.root),
             home_root=str(workspace.home_dir),
-            metadata=runtime.get("metadata") or self._build_runtime_metadata(str(runtime.get("image") or ""), workspace),
+            metadata=runtime.get("metadata") or await asyncio.to_thread(self._build_runtime_metadata,
+                                                                       str(runtime.get("image") or ""), workspace),
         )
 
     def _build_run_args(
@@ -1200,6 +1205,7 @@ class WorkspaceRuntimeService:
                 raise
             (workspace.metadata_dir / "workspace_sync_pending.json").unlink(missing_ok=True)
             await self._collect_locked(workspace.workspace_id, reason="dns_resolution_failure")
+            self._host_dns_servers_cache = None
             self._running_commands[workspace.workspace_id] -= 1
             try:
                 return await self.run_shell(
@@ -1493,12 +1499,21 @@ class WorkspaceRuntimeService:
         discovered = self._discover_host_dns_servers()
         return list(discovered)
 
+    async def _prime_windows_dns(self) -> None:
+        if (os.name != "nt" or self._host_dns_servers_cache is not None or settings.sandbox_docker_dns_servers
+                or not settings.sandbox_docker_auto_dns_from_host):
+            return
+        async with self._host_dns_lock:
+            if self._host_dns_servers_cache is None:
+                await asyncio.to_thread(self._discover_host_dns_servers)
+
     def _discover_host_dns_servers(self) -> tuple[str, ...]:
         if self._host_dns_servers_cache is not None:
             return self._host_dns_servers_cache
         discovered: list[str] = []
         if os.name == "nt":
-            discovered = self._discover_windows_dns_servers()
+            self._host_dns_servers_cache = tuple(self._discover_windows_dns_servers())
+            return self._host_dns_servers_cache
         else:
             discovered = self._discover_resolv_conf_dns_servers(Path("/etc/resolv.conf"))
         if discovered:

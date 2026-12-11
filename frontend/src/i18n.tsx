@@ -7,6 +7,7 @@ const LANGUAGE_KEY = "aethercore_language";
 const THEME_KEY = "aethercore_theme";
 const HIDE_REASONING_KEY = "aethercore_hide_reasoning";
 const NOTIFY_COMPLETE_KEY = "aethercore_notify_complete";
+const INFERENCE_TELEMETRY_KEY = "aethercore_inference_telemetry";
 
 const messages = {
   "zh-CN": {
@@ -29,6 +30,9 @@ const messages = {
     "settings.account": "账号管理",
     "settings.theme": "主题色",
     "settings.language": "语言",
+    "settings.inferenceTelemetry": "开发者观测与推理诊断模式",
+    "settings.inferenceTelemetryHelp": "开发者观测与推理诊断说明",
+    "settings.inferenceTelemetryHint": "在工作台显示每轮推理指标和会话诊断。",
     "settings.profile": "个人资料",
     "settings.signOutHint": "退出后需要重新登录才能继续访问工作台。",
     "settings.close": "关闭",
@@ -373,6 +377,9 @@ const messages = {
     "settings.account": "Account",
     "settings.theme": "Theme",
     "settings.language": "Language",
+    "settings.inferenceTelemetry": "Inference & Harness Telemetry",
+    "settings.inferenceTelemetryHelp": "About inference telemetry",
+    "settings.inferenceTelemetryHint": "Show per-turn inference metrics and session diagnostics in the workbench.",
     "settings.profile": "Profile",
     "settings.signOutHint": "You will need to sign in again to continue using the workbench.",
     "settings.close": "Close",
@@ -713,6 +720,8 @@ type PreferencesContextValue = {
   hideReasoning: boolean;
   setHideReasoning: (hide: boolean) => void;
   notifyOnComplete: boolean;
+  inferenceTelemetry: boolean;
+  setInferenceTelemetry: (enabled: boolean) => void;
   setNotifyOnComplete: (notify: boolean) => void;
   notificationsSupported: boolean;
   notificationPermission: NotificationPermission | "unsupported";
@@ -748,6 +757,7 @@ export function AppPreferencesProvider({ children }: { children: ReactNode }) {
   const [notifyOnComplete, setNotifyOnCompleteState] = useState(() => {
     return window.localStorage.getItem(NOTIFY_COMPLETE_KEY) === "true";
   });
+  const [inferenceTelemetry, setInferenceTelemetryState] = useState(() => window.localStorage.getItem(INFERENCE_TELEMETRY_KEY) === "true");
   const [notificationPermission, setNotificationPermission] = useState<NotificationPermission | "unsupported">(() =>
     typeof window !== "undefined" && "Notification" in window ? Notification.permission : "unsupported",
   );
@@ -789,6 +799,11 @@ export function AppPreferencesProvider({ children }: { children: ReactNode }) {
         setHideReasoningState(hide);
       },
       notifyOnComplete,
+      inferenceTelemetry,
+      setInferenceTelemetry: (enabled) => {
+        window.localStorage.setItem(INFERENCE_TELEMETRY_KEY, String(enabled));
+        setInferenceTelemetryState(enabled);
+      },
       setNotifyOnComplete: (notify) => {
         window.localStorage.setItem(NOTIFY_COMPLETE_KEY, String(notify));
         setNotifyOnCompleteState(notify);
@@ -813,7 +828,7 @@ export function AppPreferencesProvider({ children }: { children: ReactNode }) {
         return localized[key] ?? fallback[key] ?? key;
       },
     }),
-    [language, resolvedTheme, theme, themeLocked, hideReasoning, notifyOnComplete, notificationPermission],
+    [language, resolvedTheme, theme, themeLocked, hideReasoning, notifyOnComplete, notificationPermission, inferenceTelemetry],
   );
 
   return <PreferencesContext.Provider value={value}>{children}</PreferencesContext.Provider>;

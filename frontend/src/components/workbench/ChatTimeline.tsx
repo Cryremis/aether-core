@@ -7,9 +7,10 @@ import "@xterm/xterm/css/xterm.css";
 import { MemoizedMarkdown, renderAssistantSegments, formatElapsedMs, formatTimestamp } from "../../pages/workbench/markdown";
 import type { AssistantBlock, ChatMessage } from "../../pages/workbench/types";
 import { useAppPreferences } from "../../i18n";
-import { getTranscriptToolDetail, type SubagentRunSummary } from "../../api/client";
+import { getTranscriptToolDetail, type InferenceAttempt, type SubagentRunSummary } from "../../api/client";
 import type { TranscriptStore } from "../../pages/workbench/transcriptStore";
 import { WorkbenchIcons as Icons } from "./WorkbenchIcons";
+import { InferenceMessageMetrics } from "./InferenceDiagnostics";
 
 type ChatTimelineProps = {
   contentRef?: RefObject<HTMLDivElement | null>;
@@ -30,6 +31,8 @@ type ChatTimelineProps = {
   subagents?: SubagentRunSummary[];
   actionsDisabled?: boolean;
   showMessageTimestamps?: boolean;
+  inferenceAttempts?: ReadonlyMap<string, InferenceAttempt[]>;
+  onOpenInference?: () => void;
 };
 
 type SummaryResult = {
@@ -1169,7 +1172,7 @@ function CompactionSummary({ content }: { content: string }) {
 }
 
 type RowProps = Pick<ChatTimelineProps, "onForkUserMessage" | "onRerunFromMessage" | "onEditUserMessage" |
-  "onOpenSubagent" | "subagents" | "sessionId" | "transcriptStore"> & {
+  "onOpenSubagent" | "subagents" | "sessionId" | "transcriptStore" | "inferenceAttempts" | "onOpenInference"> & {
   item: ChatMessage;
   editingMessageId: string | null;
   handleStartEdit: (messageId: string, content: string) => void;
@@ -1181,11 +1184,13 @@ type RowProps = Pick<ChatTimelineProps, "onForkUserMessage" | "onRerunFromMessag
 const TimelineRow = memo(function TimelineRow({
   item, transcriptStore, editingMessageId, handleStartEdit, hideReasoning,
   onForkUserMessage, onRerunFromMessage, onEditUserMessage, onOpenSubagent,
-  subagents, sessionId, actionsDisabled, showMessageTimestamps,
+  subagents, sessionId, actionsDisabled, showMessageTimestamps, inferenceAttempts, onOpenInference,
 }: RowProps) {
   const subscribe = useCallback((listener: () => void) => transcriptStore?.subscribeRow(item.id, listener) ?? (() => {}), [transcriptStore, item.id]);
   const getSnapshot = useCallback(() => transcriptStore?.get(item.id) ?? item, [transcriptStore, item]);
   const message = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  const attempts = message.role === "assistant" && message.runId ? inferenceAttempts?.get(message.runId) : undefined;
+  const metrics = attempts?.length && onOpenInference ? <InferenceMessageMetrics attempts={attempts} onOpen={onOpenInference} /> : null;
   return message.role === "user" ? (
     <UserMessageBubble
       key={message.id}
@@ -1262,7 +1267,7 @@ const TimelineRow = memo(function TimelineRow({
           ),
         )}
       </div>
-      <div className="assistant-sidecar">
+      <div className={`assistant-sidecar${metrics ? " assistant-sidecar--with-metrics" : ""}`}>
         {showMessageTimestamps && message.timestamp ? (
           <TimestampBadge timestamp={message.timestamp} />
         ) : null}
@@ -1275,6 +1280,7 @@ const TimelineRow = memo(function TimelineRow({
         ) : message.elapsedMs !== null && message.elapsedMs >= 0 ? (
           <div className="elapsed-badge">{formatElapsedMs(message.elapsedMs)}</div>
         ) : null}
+        {metrics}
       </div>
     </div>
   );
@@ -1284,7 +1290,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
   const {
     contentRef, scrollElement, scrollToLatestRef, transcriptStore, loading, messages,
     subagents, sessionId, actionsDisabled = false, showMessageTimestamps = false,
-    hasOlder = false, loadingOlder = false, olderError,
+    hasOlder = false, loadingOlder = false, olderError, inferenceAttempts,
   } = props;
   const { hideReasoning } = useAppPreferences();
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
@@ -1296,6 +1302,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
     onRerunFromMessage: (id: string) => handlers.current.onRerunFromMessage?.(id),
     onEditUserMessage: (id: string, content: string) => handlers.current.onEditUserMessage?.(id, content),
     onOpenSubagent: (id: string) => handlers.current.onOpenSubagent?.(id),
+    onOpenInference: () => handlers.current.onOpenInference?.(),
   }), []);
   const virtual = scrollElement !== undefined;
   const editIndex = useMemo(() => editingMessageId ? messages.findIndex((row) => row.id === editingMessageId) : -1,
@@ -1353,7 +1360,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
 
   const renderRow = (item: ChatMessage) => (
     <TimelineRow key={item.id} item={item} {...actions} transcriptStore={transcriptStore}
-      sessionId={sessionId} subagents={subagents} hideReasoning={hideReasoning}
+      sessionId={sessionId} subagents={subagents} hideReasoning={hideReasoning} inferenceAttempts={inferenceAttempts}
       editingMessageId={item.id === editingMessageId ? editingMessageId : null}
       actionsDisabled={actionsDisabled} showMessageTimestamps={showMessageTimestamps} />
   );

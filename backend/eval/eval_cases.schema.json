@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AetherCore golden cases",
+  "type": "array",
+  "minItems": 1,
+  "items": {
+    "type": "object",
+    "required": ["case_id", "site", "assertions"],
+    "additionalProperties": false,
+    "oneOf": [{"required": ["user_prompt"]}, {"required": ["turns"]}],
+    "properties": {
+      "case_id": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+$"},
+      "site": {"type": "string", "minLength": 1},
+      "user_prompt": {"type": "string", "minLength": 1},
+      "turns": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+      "host_context": {"type": "object"},
+      "tool_fixtures": {
+        "type": "array",
+        "items": {
+          "type": "object", "required": ["tool_name", "response"], "additionalProperties": false,
+          "properties": {
+            "tool_name": {"$ref": "#/$defs/toolName"},
+            "description": {"type": "string"},
+            "arguments": {"type": "object"},
+            "input_schema": {"type": "object"},
+            "http_status": {"type": "integer", "minimum": 200, "maximum": 599},
+            "response": {}
+          }
+        }
+      },
+      "assertions": {
+        "type": "array", "minItems": 1,
+        "items": {
+          "oneOf": [
+            {"type": "object", "required": ["type", "tool_name"], "additionalProperties": false,
+             "properties": {"type": {"const": "required_tool"}, "tool_name": {"$ref": "#/$defs/toolName"}}},
+            {"type": "object", "required": ["type", "tool_name", "arguments"], "additionalProperties": false,
+             "properties": {"type": {"const": "http_arguments"}, "tool_name": {"$ref": "#/$defs/toolName"}, "arguments": {"type": "object"}}},
+            {"type": "object", "required": ["type", "value"], "additionalProperties": false,
+             "properties": {"type": {"const": "output_contains"}, "value": {"type": ["string", "number"], "minLength": 1}}},
+            {"type": "object", "required": ["type", "tool_name"], "additionalProperties": false,
+             "properties": {"type": {"const": "forbidden_action"}, "tool_name": {"$ref": "#/$defs/toolName"}, "arguments": {"type": "object"}}}
+          ]
+        }
+      },
+      "mock_steps": {
+        "description": "Deterministic responses for --mock-llm only.",
+        "type": "array", "minItems": 1,
+        "items": {
+          "type": "object", "additionalProperties": false,
+          "oneOf": [{"required": ["tool_name"]}, {"required": ["content"]}],
+          "properties": {"tool_name": {"$ref": "#/$defs/toolName"}, "arguments": {"type": "object"}, "content": {"type": "string", "minLength": 1}}
+        }
+      }
+    }
+  },
+  "$defs": {"toolName": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_-]{0,63}$"}}
+}

@@ -158,6 +158,7 @@ def test_run_claim_and_terminal_state_are_persisted(tmp_path) -> None:
     )
     scheduler = ScheduleScheduler()
     asyncio.run(scheduler.tick_once())
+    assert asyncio.run(scheduler.health())["queued"] == 1
     queued = store_service.list_schedule_task_runs(task.task_id)[0]
 
     claimed = store_service.claim_next_schedule_run(
@@ -167,13 +168,21 @@ def test_run_claim_and_terminal_state_are_persisted(tmp_path) -> None:
     assert claimed is not None
     assert claimed["run_id"] == queued["run_id"]
     assert claimed["status"] == "running"
+    assert asyncio.run(scheduler.health())["queued"] == 0
     assert store_service.claim_next_schedule_run(
         lease_owner="test-worker-2",
         lease_expires_at=(datetime.now(timezone.utc) + timedelta(seconds=120)).isoformat(),
     ) is None
+    run_id = str(queued["run_id"])
+    renewed_until = (datetime.now(timezone.utc) + timedelta(seconds=240)).isoformat()
+    assert not store_service.renew_schedule_run_lease(run_id, "test-worker-2", renewed_until)
+    assert store_service.finish_schedule_run(run_id, status="failed", lease_owner="test-worker-2") is None
+    assert store_service.renew_schedule_run_lease(run_id, "test-worker", renewed_until)
+    assert store_service.get_schedule_run(run_id)["lease_expires_at"] == renewed_until
 
     finished = store_service.finish_schedule_run(
         str(queued["run_id"]),
+        lease_owner="test-worker",
         status="succeeded",
         session_id="sess_run",
         conversation_id="conv_run",
@@ -186,6 +195,26 @@ def test_run_claim_and_terminal_state_are_persisted(tmp_path) -> None:
     updated = store_service.get_schedule_task(task.task_id)
     assert updated["last_successful_run_at"] is not None
     assert updated["consecutive_failure_count"] == 0
+
+
+def test_expired_running_schedule_cancels_linked_agent(tmp_path) -> None:
+    initialize_store(tmp_path)
+    identity = ScheduleIdentity(owner_user_id=1)
+    task = schedule_service.create(create_request(), identity=identity, created_via="ui")
+    due = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()
+    store_service.update_schedule_task(task.task_id, {"next_run_at": due}, expected_revision=task.revision)
+    scheduler = ScheduleScheduler()
+    asyncio.run(scheduler.tick_once())
+    run = store_service.claim_next_schedule_run(lease_owner="worker", lease_expires_at=due)
+    run_id = run["run_id"]
+    agent = store_service.create_agent_run(run_id="agent-expired", session_id="sess-expired")
+    with store_service._connect() as conn:
+        conn.execute("UPDATE scheduled_task_runs SET agent_run_id=?, session_id=? WHERE run_id=?",
+                     (agent["run_id"], agent["session_id"], run_id))
+    asyncio.run(scheduler._recover_expired_runs())
+    assert store_service.get_schedule_run(run_id)["status"] == "failed"
+    assert store_service.get_agent_run(agent["run_id"])["status"] == "cancelled"
+    assert store_service.finish_schedule_run(run_id, lease_owner="worker", status="succeeded") is None
 
 
 def test_pause_resume_and_archive_lifecycle(tmp_path) -> None:

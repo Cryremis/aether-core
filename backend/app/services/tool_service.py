@@ -1358,10 +1358,16 @@ class ToolService:
                       run_id: str | None = None, tool_call_id: str | None = None,
                       output_event_callback=None, catalog_snapshot=None) -> ToolExecutionResult:
         from app.services.context.history_store import history_store
+        from app.services.eval_fixtures import active_eval_fixtures
         from app.services.tool_result_service import ToolExecutionError
+        fixtures = active_eval_fixtures.get()
         if tool_name in CROSS_CHAT_TOOLS and not cross_chat_available(session):
+            if fixtures is not None:
+                return fixtures.invoke(tool_name, arguments, validation_error="工具不在当前授权范围")
             return ToolExecutionResult.failure("tool.forbidden", "工具不在当前授权范围", code="TOOL_NOT_ALLOWED", message=tool_name)
         if session.allowed_tools is not None and tool_name not in session.allowed_tools:
+            if fixtures is not None:
+                return fixtures.invoke(tool_name, arguments, validation_error="工具不在当前授权范围")
             return ToolExecutionResult.failure("tool.forbidden", "工具不在当前授权范围", code="TOOL_NOT_ALLOWED", message=tool_name)
         schema = None
         if catalog_snapshot is not None:
@@ -1374,6 +1380,8 @@ class ToolService:
                     "name": tool_name, "parameters": descriptor.get("input_schema") or {"type": "object"},
                 }}, business_timeout=TIMEOUT_SECONDS_PROPERTY in (descriptor.get("input_schema") or {}).get("properties", {}))["function"]["parameters"]
             if schema is None:
+                if fixtures is not None:
+                    return fixtures.invoke(tool_name, arguments, validation_error="工具未在当前目录中暴露")
                 return ToolExecutionResult.failure("tool.forbidden", "工具未在当前目录中暴露", code="TOOL_NOT_EXPOSED", message=tool_name)
         else:
             registered = next((item for item in self._registry.get_schemas()
@@ -1384,9 +1392,13 @@ class ToolService:
             from app.services.tool_argument_schema import validate_arguments
             error = validate_arguments(schema, arguments)
             if error:
+                if fixtures is not None:
+                    return fixtures.invoke(tool_name, arguments, validation_error=error)
                 return ToolExecutionResult.failure("tool.invalid_arguments", "工具参数与 schema 不匹配",
                     code="TOOL_ARGUMENTS_INVALID", message=error, retryable=True,
                     next_action="按返回的字段路径修正参数后重试；保持对象和数组原生结构，不要反复提交相同输入。")
+        if fixtures is not None:
+            return fixtures.invoke(tool_name, arguments)
         if run_id and tool_call_id:
             digest = hashlib.sha256(json.dumps([tool_name, arguments], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
             state, saved = await durable_io(history_store.claim_tool, session.session_id, run_id, tool_call_id, digest)

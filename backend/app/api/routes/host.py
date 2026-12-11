@@ -21,7 +21,7 @@ from app.schemas.host import (
     HostToolCatalogReplaceRequest,
 )
 from app.schemas.agent import AgentEvent
-from app.services.agent_run_service import AgentRunBusy, agent_run_service
+from app.services.agent_run_service import AgentRunBusy, AgentRunCapacity, agent_run_service
 from app.services.host_control_service import host_control_service
 from app.services.session_service import session_service
 from app.services.session_inspection import inspect_context, inspect_tools
@@ -289,6 +289,8 @@ async def send_host_message(
             idempotency_key=request.idempotency_key,
             reasoning_effort=request.reasoning_effort,
         )
+    except AgentRunCapacity as exc:
+        raise HTTPException(status_code=429, detail=str(exc), headers={"Retry-After": "1"}) from exc
     except LookupError as exc:
         raise HTTPException(status_code=404, detail="会话不存在") from exc
     except RuntimeError as exc:
@@ -299,18 +301,27 @@ async def send_host_message(
     run_id = str(result["run_id"])
 
     async def event_stream():
+        cursor = 0
+        queue, live = await agent_run_service.subscribe_from(run_id, cursor)
         try:
-            queue = await agent_run_service.subscribe(run_id)
+            async for event in agent_run_service.replay_events(run_id, str(result["session_id"]), cursor):
+                cursor = int(event.seq or cursor)
+                yield _sse(event)
+                if event.type == "completed":
+                    return
+            while live:
+                event = await queue.get()
+                if event is None:
+                    return
+                if not event.seq or event.seq <= cursor:
+                    continue
+                cursor = event.seq
+                yield _sse(event)
+                if event.type == "completed":
+                    return
         except RunReplayExpired as exc:
             yield _sse(AgentEvent(type="replay_expired", session_id=str(result["session_id"]), run_id=run_id,
                                   payload=exc.detail()))
-            return
-        try:
-            while True:
-                event = await queue.get()
-                if event is None:
-                    break
-                yield _sse(event)
         finally:
             await agent_run_service.unsubscribe(run_id, queue)
 

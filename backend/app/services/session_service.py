@@ -399,6 +399,9 @@ class SessionService:
             frozen_system_messages=payload.get("frozen_system_messages", []),
             frozen_tools_hash=str(payload.get("frozen_tools_hash") or ""),
             frozen_history_prefix_hash=str(payload.get("frozen_history_prefix_hash") or ""),
+            cache_friendly_prompt_mode=payload.get("cache_friendly_prompt_mode"),
+            cache_friendly_system_messages=payload.get("cache_friendly_system_messages", []),
+            cache_friendly_tools=payload.get("cache_friendly_tools"),
             ledger_revision=int(payload.get("ledger_revision", 0)),
             message_schema_version=int(payload.get("message_schema_version", 1)),
             allow_network=bool(payload.get("allow_network", True)),
@@ -485,6 +488,9 @@ class SessionService:
             "frozen_system_messages": session.frozen_system_messages,
             "frozen_tools_hash": session.frozen_tools_hash,
             "frozen_history_prefix_hash": session.frozen_history_prefix_hash,
+            "cache_friendly_prompt_mode": session.cache_friendly_prompt_mode,
+            "cache_friendly_system_messages": session.cache_friendly_system_messages,
+            "cache_friendly_tools": session.cache_friendly_tools,
             "message_schema_version": session.message_schema_version,
             "allow_network": session.allow_network,
             "disabled_capability_ids": session.disabled_capability_ids,
@@ -521,6 +527,10 @@ class SessionService:
                     time.sleep(0.05)
         finally:
             temporary_path.unlink(missing_ok=True)
+
+    def evict_cached_session(self, session_id: str) -> None:
+        with self._metadata_lock(session_id):
+            self._sessions.pop(session_id, None)
 
     def delete_session(self, session_id: str) -> bool:
         from app.services.context.history_store import history_store

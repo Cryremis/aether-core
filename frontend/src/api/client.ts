@@ -1026,6 +1026,64 @@ export async function inspectSession<K extends "context/status" | "tools">(
   return (await response.json()).data;
 }
 
+export type InferenceMetrics = {
+  trace_id?: string;
+  cache_friendly_prompt_mode: boolean;
+  divergence_reason?: string | null;
+  prefix_diverged_at_index?: number | null;
+  compaction_triggered?: boolean;
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  cached_tokens?: number;
+  created_cache_tokens?: number;
+  reasoning_tokens?: number;
+  usage_reported?: boolean;
+  ttft_ms?: number | null;
+  ttft_reasoning_ms?: number | null;
+  ttft_content_ms?: number | null;
+  tpot_ms?: number | null;
+  llm_e2e_ms?: number;
+  tool_exec_ms?: number;
+  queue_db_overhead_ms?: number;
+};
+
+export type InferenceAttempt = {
+  cursor: number;
+  attempt_id: string;
+  run_id: string | null;
+  turn_index: number | null;
+  model: string | null;
+  status: string;
+  telemetry: InferenceMetrics;
+};
+
+export type InferenceDiagnostics = {
+  items: InferenceAttempt[];
+  next_before: number | null;
+  cache_friendly_prompt_mode: boolean;
+  cohorts?: { mode: 0 | 1 | null; attempts: number; prompt: number; cached: number;
+    ttft_samples: number; ttft_total: number; model: number; tools: number; overhead: number }[];
+};
+
+export async function getInferenceDiagnostics(sessionId: string, before?: number, signal?: AbortSignal, includeSummary = false): Promise<InferenceDiagnostics> {
+  const query = new URLSearchParams();
+  if (before) query.set("before", String(before));
+  if (includeSummary) query.set("include_summary", "true");
+  const response = await apiFetch(`/agent/${encodeURIComponent(sessionId)}/inference/telemetry?${query}`, { signal });
+  if (!response.ok) throw new Error(await readErrorMessage(response, `HTTP ${response.status}`));
+  return (await response.json()).data;
+}
+
+export async function setInferenceMode(sessionId: string, enabled: boolean): Promise<boolean> {
+  const response = await apiFetch(`/agent/${encodeURIComponent(sessionId)}/inference/mode`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ cache_friendly_prompt_mode: enabled }),
+  });
+  if (!response.ok) throw new Error(await readErrorMessage(response, `HTTP ${response.status}`));
+  return (await response.json()).data.cache_friendly_prompt_mode;
+}
+
 export async function listCapabilities(sessionId?: string) {
   const query = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
   const response = await apiFetch(`/capabilities${query}`);

@@ -22,6 +22,7 @@ docs/
 !/docs/context-compaction.md
 !/docs/infrastructure-recovery.md
 !/docs/market-skill-workspaces.md
+!/docs/harness-telemetry-and-eval.md
 .DS_Store
 Thumbs.db
 storage/sessions/

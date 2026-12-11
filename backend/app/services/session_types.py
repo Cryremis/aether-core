@@ -84,6 +84,9 @@ class AgentSession:
     frozen_system_messages: list[dict[str, Any]] = field(default_factory=list)
     frozen_tools_hash: str = ""
     frozen_history_prefix_hash: str = ""
+    cache_friendly_prompt_mode: bool | None = None
+    cache_friendly_system_messages: list[dict[str, Any]] = field(default_factory=list)
+    cache_friendly_tools: list[dict[str, Any]] | None = None
     ledger_revision: int = 0
     checkpoint_generation: int = field(default=0, init=False, repr=False)
     message_schema_version: int = CONTEXT_MESSAGE_SCHEMA_VERSION
@@ -98,6 +101,11 @@ class AgentSession:
     active_run: SessionRunContext | None = None
     last_abort: SessionRunContext | None = None
     active_run_view: dict[str, Any] | None = None
+
+    def uses_cache_friendly_prompt(self) -> bool:
+        from app.core.config import settings
+
+        return settings.cache_friendly_prompt_mode if self.cache_friendly_prompt_mode is None else self.cache_friendly_prompt_mode
 
     def touch(self) -> None:
         self.last_access = time.time()

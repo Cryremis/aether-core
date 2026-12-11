@@ -20,10 +20,12 @@ from app.core.config import settings
 from app.core.model_errors import ModelStreamError, cancelled_model_error, retryable_stream_error
 from app.runtime.event_protocol import make_event
 from app.services.context.context_pipeline import context_pipeline
+from app.services.context.inference_telemetry import AttemptTiming, attempt_timing, request_prefix
 from app.services.context.message_adapter import context_message_adapter
 from app.services.context.model_profile import model_text, recover_optional_parameter, resolve_model_profile
 from app.services.context.runtime_types import ContextEventType, ContextIntegrityError, ContextOverflowError
-from app.services.durable_io import durable_io
+from app.services.durable_io import durable_io, finish_on_cancel
+from app.services.eval_fixtures import active_eval_fixtures
 from app.services.file_service import file_service
 from app.services.llm_client import llm_client
 from app.services.llm_config_service import llm_config_service
@@ -162,6 +164,8 @@ class AgentEngine:
         return max(int(message.get("turn_index", 0)) for message in session.messages) + 1
 
     def _emit_context_event(self, session: AgentSession, event_type: ContextEventType, payload: dict[str, Any]):
+        if event_type == ContextEventType.Compacted:
+            payload = {**payload, "compaction_triggered": True}
         if event_type == ContextEventType.Compacted and payload.get("compaction_id") and session.compaction_audit:
             record = session.compaction_audit[-1]
             if record["id"] == payload["compaction_id"]:
@@ -316,6 +320,8 @@ class AgentEngine:
     ) -> asyncio.Task[ToolExecutionResult]:
         if validation_error:
             async def invalid_arguments():
+                if (fixtures := active_eval_fixtures.get()) is not None:
+                    return fixtures.invoke(tool_name, tool_input, validation_error=validation_error)
                 return ToolExecutionResult.failure("tool.invalid_arguments", "工具参数无效，未执行调用", code="TOOL_ARGUMENTS_INVALID", message=validation_error,
                                                    retryable=True, next_action="按工具 schema 生成完整 JSON 对象后，以新的调用重试")
             return asyncio.create_task(invalid_arguments())
@@ -352,6 +358,7 @@ class AgentEngine:
         session: AgentSession,
         run_id: str,
         stream: AsyncIterator[dict[str, Any]],
+        timing: AttemptTiming | None = None,
     ) -> AsyncGenerator[dict[str, Any]]:
         """让无 chunk 的 LLM 等待也能被 abort event 立即唤醒。"""
         run = session.get_run(run_id)
@@ -361,9 +368,17 @@ class AgentEngine:
             return
 
         iterator = stream.__aiter__()
+
+        async def next_chunk():
+            token = attempt_timing.set(timing)
+            try:
+                return await iterator.__anext__()
+            finally:
+                attempt_timing.reset(token)
+
         try:
             while True:
-                next_chunk_task = asyncio.create_task(iterator.__anext__())
+                next_chunk_task = asyncio.create_task(next_chunk())
                 abort_task = asyncio.create_task(run.abort_event.wait())
                 try:
                     done, _ = await asyncio.wait({next_chunk_task, abort_task}, timeout=self._remaining_runtime(session, run_id), return_when=asyncio.FIRST_COMPLETED)
@@ -444,6 +459,8 @@ class AgentEngine:
     def _tools_for_context_budget(self, session: AgentSession, tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if session.allowed_tools is not None and "context_compact" not in session.allowed_tools:
             return tools
+        if any(tool.get("function", {}).get("name") == "context_compact" for tool in tools):
+            return tools
         compact_schema = tool_display_service.annotate_schemas([tool_service.get_context_compact_schema()])[0]
         return [*tools, compact_schema]
 
@@ -453,10 +470,11 @@ class AgentEngine:
 
         run = session.begin_run(run_id)
         run.message_id = f"live-{run_id}"
-        self._recover_interrupted_tool_calls(session)
-        conversation = store_service.get_conversation_by_session(session.session_id) or {}
+        await durable_io(self._recover_interrupted_tool_calls, session)
+        conversation = await asyncio.to_thread(store_service.get_conversation_by_session, session.session_id) or {}
+        configured_runtime = await asyncio.to_thread(llm_config_service.resolve_for_conversation, conversation)
         config = await self._await_operation(
-            session, run_id, llm_client.discover_limits(llm_config_service.resolve_for_conversation(conversation))
+            session, run_id, llm_client.discover_limits(configured_runtime)
         )
         config = replace(
             config, token_calibration_factor=context_pipeline.state_store.get(session).token_calibration_factor
@@ -465,7 +483,7 @@ class AgentEngine:
             session, conversation=conversation,
             runtime_sections=self._build_runtime_state_sections(session) if config.api_format == "openai-compatible" else [],
         )
-        destroyed = store_service.list_destroyed_subagent_ids_for_session(session.session_id)
+        destroyed = await asyncio.to_thread(store_service.list_destroyed_subagent_ids_for_session, session.session_id)
         history = [
             item for item in session.messages
             if str(item.get("subagent_id") or "") not in destroyed and item.get("kind") != "continuation_notice"
@@ -547,11 +565,14 @@ class AgentEngine:
         response_started_at_iso: str | None = None
         visible_started_emitted = False
         run_id = run_id or f"run_{uuid.uuid4().hex}"
+        cache_friendly = session.uses_cache_friendly_prompt()
         session.begin_run(run_id)
         from app.services.context.history_store import history_store
         from app.services.cross_chat_service import cross_chat_service
-        self._recover_interrupted_tool_calls(session)
+        await durable_io(self._recover_interrupted_tool_calls, session)
         request_turn_index = self._next_turn_index(session)
+        run_view = session.active_run_view or {}
+        admission_ms = run_view.get("admission_ms", 0) + run_view.get("scheduled_queue_ms", 0)
         session.get_run(run_id).turn_index = request_turn_index
         committed_user_message: dict[str, Any] | None = None
         if persist_user_message:
@@ -590,7 +611,7 @@ class AgentEngine:
                 if str(candidate.get("role") or "") == "user" and int(candidate.get("turn_index") or 0) == request_turn_index:
                     committed_user_message = candidate
                     break
-        conversation = store_service.get_conversation_by_session(session.session_id)
+        conversation = await asyncio.to_thread(store_service.get_conversation_by_session, session.session_id)
         is_new_conversation = conversation is None or conversation.get("message_count", 0) == 0
         conversation_metadata = {}
         if conversation is not None:
@@ -599,8 +620,9 @@ class AgentEngine:
             except (TypeError, json.JSONDecodeError):
                 conversation_metadata = {}
         if conversation is None:
-            seed = self._resolve_conversation_seed(session) or {}
-            conversation = store_service.create_conversation(
+            seed = await asyncio.to_thread(self._resolve_conversation_seed, session) or {}
+            conversation = await durable_io(
+                store_service.create_conversation,
                 session_id=session.session_id,
                 title=message.strip()[:80] or "新对话",
                 host_name=session.host_name or str(seed.get("host_name") or "AetherCore"),
@@ -619,7 +641,8 @@ class AgentEngine:
             if is_new_conversation and not conversation_metadata.get("subagent")
             else None
         )
-        store_service.touch_conversation(
+        await durable_io(
+            store_service.touch_conversation,
             session.session_id,
             title=new_title,
             message_count=len(session.messages),
@@ -642,15 +665,16 @@ class AgentEngine:
                 replace_last_user_message=replace_last_user_message,
             )
 
-        llm_runtime = await self._await_operation(session, run_id, llm_client.discover_limits(
-            llm_config_service.resolve_for_conversation(conversation)))
+        configured_runtime = await asyncio.to_thread(llm_config_service.resolve_for_conversation, conversation)
+        configured_runtime = replace(configured_runtime, cache_friendly_prompt_mode=cache_friendly)
+        llm_runtime = await self._await_operation(session, run_id, llm_client.discover_limits(configured_runtime))
         from app.services.context.provider_adapters import binding
         from app.services.context.epoch import rebase_context
         current_binding = binding(llm_runtime)
         if session.provider_binding != current_binding:
             if (session.provider_binding or llm_runtime.api_format != "openai-compatible") and any(m.get("role") == "assistant" for m in session.messages):
                 await session_service.persist_async(session)
-                rebase_context(session, current_user_id=str(committed_user_message.get("message_id")) if committed_user_message else None,
+                await durable_io(rebase_context, session, current_user_id=str(committed_user_message.get("message_id")) if committed_user_message else None,
                                reason="模型、协议、账户或历史版本变化")
             if session.provider_binding:
                 session.context_state.update(token_calibration_factor=1.0, last_api_usage={},
@@ -663,7 +687,14 @@ class AgentEngine:
         except Exception:
             # 单个可选 MCP 不应阻止 Agent 使用其余能力启动。
             pass
-        catalog_snapshot = tool_service.create_catalog_snapshot(session)
+        catalog_snapshot = await asyncio.to_thread(tool_service.create_catalog_snapshot, session)
+        if cache_friendly and session.cache_friendly_tools is None:
+            session.cache_friendly_tools = self._tools_for_context_budget(
+                session, tool_display_service.annotate_schemas(catalog_snapshot.schemas),
+            )
+            await session_service.persist_async(session)
+        frozen_tools = session.cache_friendly_tools if cache_friendly else None
+        frozen_names = {tool["function"]["name"] for tool in frozen_tools} if frozen_tools is not None else set()
         turn_count = 0
         last_stop_reason: str | None = None
         last_tool_fingerprint: str | None = None
@@ -719,8 +750,8 @@ class AgentEngine:
         while True:
             turn_count += 1
 
-            if session.tool_refresh_policy == "round_boundary" and turn_count > 1:
-                refreshed_snapshot = tool_service.create_catalog_snapshot(session)
+            if (cache_friendly or session.tool_refresh_policy == "round_boundary") and turn_count > 1:
+                refreshed_snapshot = await asyncio.to_thread(tool_service.create_catalog_snapshot, session)
                 if refreshed_snapshot.fingerprint != catalog_snapshot.fingerprint:
                     previous_names = set(catalog_snapshot.host_descriptors_by_name)
                     current_names = set(refreshed_snapshot.host_descriptors_by_name)
@@ -738,6 +769,12 @@ class AgentEngine:
             from app.services.skill_tools import visible_schemas
             visible_catalog = replace(catalog_snapshot, schemas=tuple(visible_schemas(session, catalog_snapshot.schemas)))
             tools = tool_display_service.annotate_schemas(visible_catalog.schemas)
+            if frozen_tools is not None:
+                visible_catalog = replace(visible_catalog,
+                    schemas=tuple(item for item in visible_catalog.schemas if item["function"]["name"] in frozen_names),
+                    host_descriptors_by_name={name: descriptor for name, descriptor in visible_catalog.host_descriptors_by_name.items()
+                                              if name in frozen_names})
+                tools = frozen_tools
 
             if self._run_is_aborted(session, run_id):
                 if persisted_assistant_blocks or session.get_partial_content(run_id):
@@ -808,7 +845,7 @@ class AgentEngine:
                     "id": steering["message_id"], "role": "user", "content": steering["content"],
                 })
 
-            destroyed_subagent_ids = store_service.list_destroyed_subagent_ids_for_session(
+            destroyed_subagent_ids = await asyncio.to_thread(store_service.list_destroyed_subagent_ids_for_session,
                 session.session_id
             )
             visible_messages = [
@@ -817,8 +854,17 @@ class AgentEngine:
                 if str(message.get("subagent_id") or "") not in destroyed_subagent_ids
                 and (message.get("kind") != "continuation_notice" or message.get("run_id") == run_id)
             ]
-            system_messages = self._build_system_messages(session, conversation=conversation,
-                runtime_sections=[] if llm_runtime.api_format != "openai-compatible" else self._build_runtime_state_sections(session))
+            request_tail = []
+            if cache_friendly:
+                system_messages, state_tail = await asyncio.to_thread(prompt_service.cache_friendly_parts, session,
+                    conversation=conversation, runtime_sections=self._build_runtime_state_sections(session))
+                if not session.cache_friendly_system_messages:
+                    session.cache_friendly_system_messages = copy.deepcopy(system_messages)
+                    await session_service.persist_async(session)
+                request_tail.append(state_tail)
+            else:
+                system_messages = await asyncio.to_thread(self._build_system_messages, session, conversation=conversation,
+                    runtime_sections=[] if llm_runtime.api_format != "openai-compatible" else self._build_runtime_state_sections(session))
             if llm_runtime.api_format != "openai-compatible":
                 from app.services.context.provider_adapters import history_system_rules
                 history_prefix_hash = hashlib.sha256(json.dumps(history_system_rules(visible_messages), sort_keys=True, ensure_ascii=False).encode()).hexdigest()
@@ -827,36 +873,33 @@ class AgentEngine:
                     or (session.frozen_tools_hash and session.frozen_tools_hash != tools_hash)
                     or (session.frozen_history_prefix_hash and session.frozen_history_prefix_hash != history_prefix_hash)):
                     await session_service.persist_async(session)
-                    rebase_context(session, current_user_id=str(committed_user_message.get("message_id")) if committed_user_message else None,
+                    await durable_io(rebase_context, session, current_user_id=str(committed_user_message.get("message_id")) if committed_user_message else None,
                                    reason="系统指令或工具目录前缀变化")
                     visible_messages = list(session.messages)
                 session.frozen_system_messages = system_messages
                 session.frozen_tools_hash = tools_hash
                 session.frozen_history_prefix_hash = history_prefix_hash
-            raw_messages: list[dict[str, Any]] = [
-                *system_messages,
-                *visible_messages,
-            ]
+            raw_messages = [*system_messages, *visible_messages, *request_tail]
             tools_for_estimation = self._tools_for_context_budget(session, tools)
             effective_tools = [] if llm_runtime.extra_body.get("tools") == [] else tools_for_estimation
-            if resolve_model_profile(llm_runtime).requires_reasoning(llm_runtime, effective_tools) and history_store.restore_reasoning(session, llm_runtime):
+            if resolve_model_profile(llm_runtime).requires_reasoning(llm_runtime, effective_tools) and await durable_io(history_store.restore_reasoning, session, llm_runtime):
                 await session_service.persist_async(session)
             if llm_runtime.api_format != "openai-compatible" and any(
                 message.get("role") == "assistant" and message.get("status") == "incomplete"
                 and not message.get("provider_payload") and not message.get("projection_only") for message in visible_messages
             ):
                 await session_service.persist_async(session)
-                rebase_context(session, current_user_id=str(committed_user_message.get("message_id")) if committed_user_message else None,
+                await durable_io(rebase_context, session, current_user_id=str(committed_user_message.get("message_id")) if committed_user_message else None,
                                reason="上次原生响应中断，尚未取得完整签名状态")
                 visible_messages = list(session.messages)
-                raw_messages = [*system_messages, *visible_messages]
+                raw_messages = [*system_messages, *visible_messages, *request_tail]
                 await session_service.persist_async(session)
             llm_runtime = replace(llm_runtime, token_calibration_factor=context_pipeline.state_store.get(session).token_calibration_factor)
             context_request = dict(session=session, llm_runtime=llm_runtime, messages=raw_messages,
                 turn_index=request_turn_index, tools=tools_for_estimation, max_output_tokens=llm_client.output_limit(llm_runtime))
             try:
                 prepared = await self._await_operation(session, run_id, context_pipeline.prepare_for_llm_async(**context_request))
-                selected_tools = tools_for_estimation if prepared.ephemeral_warning or llm_runtime.api_format != "openai-compatible" else tools
+                selected_tools = tools_for_estimation if cache_friendly or prepared.ephemeral_warning or llm_runtime.api_format != "openai-compatible" else tools
                 try:
                     prepared_payload = llm_client._payload(llm_runtime, prepared.messages, selected_tools, stream=True, reasoning_effort=reasoning_effort)
                 except ContextOverflowError as exc:
@@ -898,10 +941,11 @@ class AgentEngine:
             if active:
                 active.context_system_messages = copy.deepcopy(system_messages)
                 active.context_tools = copy.deepcopy(tools) if prepared_payload.get("tools") else []
-            await durable_io(history_store.start_attempt, session.session_id, attempt_id, {
+            attempt_started = time.perf_counter()
+            prefix_audit = await durable_io(history_store.start_attempt, session.session_id, attempt_id, {
                 "purpose": "conversation",
                 "model": llm_runtime.model, "api_format": llm_runtime.api_format,
-                "run_id": run_id, "turn_index": request_turn_index,
+                "run_id": run_id, "trace_id": run_id, "turn_index": request_turn_index,
                 "message_id": active.message_id if active else None, "step_id": active.step_id if active else None,
                 "continuation_of": active.continuation_of if active else None,
                 "request_hash": hashlib.sha256(json.dumps(prepared_payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest(),
@@ -922,20 +966,28 @@ class AgentEngine:
                 "tool_names": llm_client.describe_replay(llm_runtime, prepared_payload)["tool_names"],
                 "tool_catalog_revision": catalog_snapshot.revision,
                 "replay_projection": llm_client.describe_replay(llm_runtime, prepared_payload),
-            })
+            }, prefix=request_prefix(prepared_payload, session.provider_binding), cache_friendly=cache_friendly)
+            timing = AttemptTiming(db_overhead_ms=admission_ms + (time.perf_counter() - attempt_started) * 1000)
+            admission_ms = 0
+            measured_stream = self._stream_llm_until_abort(
+                session, run_id,
+                llm_client.stream_chat_completion(llm_runtime, messages, tools,
+                    reasoning_effort=reasoning_effort, prepared_payload=prepared_payload),
+                timing,
+            )
+
+            async def persist_measurement() -> dict:
+                await measured_stream.aclose()
+                values = {**timing.metrics(), "compaction_triggered": bool(prepared.compacted)}
+                try:
+                    await durable_io(history_store.update_attempt_telemetry, session.session_id, attempt_id, values)
+                except Exception:
+                    logger.exception("Failed to persist inference metrics for attempt %s", attempt_id)
+                return values
 
             try:
-                async for chunk in self._stream_llm_until_abort(
-                    session,
-                    run_id,
-                    llm_client.stream_chat_completion(
-                        llm_runtime,
-                        messages,
-                        tools,
-                        reasoning_effort=reasoning_effort,
-                        prepared_payload=prepared_payload,
-                    ),
-                ):
+                async for chunk in measured_stream:
+                    timing.observe(chunk)
                     if isinstance(chunk.get("provider_payload"), dict):
                         provider_payload = chunk["provider_payload"]
                         if active:
@@ -1089,7 +1141,7 @@ class AgentEngine:
                     from app.services.context.provider_adapters import binding
                     if llm_runtime.api_format != "openai-compatible":
                         await session_service.persist_async(session)
-                        rebase_context(session, current_user_id=str(committed_user_message.get("message_id")) if committed_user_message else None, reason="服务参数兼容恢复")
+                        await durable_io(rebase_context, session, current_user_id=str(committed_user_message.get("message_id")) if committed_user_message else None, reason="服务参数兼容恢复")
                     session.provider_binding = binding(llm_runtime)
                     await session_service.persist_async(session)
                     continue
@@ -1198,6 +1250,11 @@ class AgentEngine:
                         reasoning_content=assistant_reasoning, provider_payload=provider_payload,
                         attempt_id=attempt_id, status="incomplete")
                 raise
+            finally:
+                metrics = await finish_on_cancel(persist_measurement())
+
+            yield make_event(session, "inference_telemetry", attempt_id=attempt_id, run_id=run_id,
+                             turn_index=request_turn_index, telemetry={**prefix_audit, **metrics})
 
             if self._run_is_aborted(session, run_id):
                 if persisted_assistant_blocks or session.get_partial_content(run_id):
@@ -1272,7 +1329,7 @@ class AgentEngine:
                 # 每个有效生成结束后重置瞬时故障预算，长任务不会耗尽全程共用的三次机会。
                 llm_retry_deadline, llm_retry_count = 0.0, 0
             if last_usage_payload:
-                context_pipeline.update_api_usage(session, last_usage_payload, runtime=llm_runtime)
+                await durable_io(context_pipeline.update_api_usage, session, last_usage_payload, runtime=llm_runtime)
             if active_reasoning_block_id:
                 self._update_assistant_block(
                     persisted_assistant_blocks,
@@ -1309,6 +1366,7 @@ class AgentEngine:
 
             if tool_calls:
                 pending_compaction = None
+                tool_exec_ms = 0.0
                 tool_fingerprint = self._fingerprint_tool_calls(tool_calls, visible_catalog.schemas)
                 if tool_fingerprint == last_tool_fingerprint:
                     stall_rounds += 1
@@ -1323,7 +1381,7 @@ class AgentEngine:
                     })
                     stall_rounds = 0
                     last_tool_fingerprint = None
-                    context_pipeline.reset_reactive_retry(session)
+                    await durable_io(context_pipeline.reset_reactive_retry, session)
                     continue
 
                 assistant_message["tool_calls"] = [
@@ -1392,7 +1450,7 @@ class AgentEngine:
                     if visible_started_event is not None:
                         yield visible_started_event
                     tool_started_at = time.perf_counter()
-                    tool_output_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+                    tool_output_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=128)
                     execution_task = self._start_tool_execution(
                         session,
                         tool_name=tool_name,
@@ -1404,6 +1462,12 @@ class AgentEngine:
                         validation_error=validation_error,
                     )
                     session.set_tool_task(run_id, execution_task)
+                    tool_end: list[float] = []
+
+                    def track_tool_end(_task, ended=tool_end):
+                        ended.append(time.perf_counter())
+
+                    execution_task.add_done_callback(track_tool_end)
                     try:
                         while True:
                             if self._run_is_aborted(session, run_id):
@@ -1522,6 +1586,12 @@ class AgentEngine:
                             await self._cleanup_tool_execution(execution_task)
                         session.clear_tool_running(run_id)
                         session.set_tool_task(run_id, None)
+                        tool_exec_ms += ((tool_end[0] if tool_end else time.perf_counter()) - tool_started_at) * 1000
+                        try:
+                            await durable_io(history_store.update_attempt_telemetry, session.session_id, attempt_id,
+                                             {"tool_exec_ms": round(tool_exec_ms, 2)})
+                        except Exception:
+                            logger.exception("Failed to persist tool timing for attempt %s", attempt_id)
                     tool_result_text = tool_result_renderer.render(result)
                     for runtime_event in result.runtime_events:
                         event_type = runtime_event.get("type")
@@ -1538,6 +1608,7 @@ class AgentEngine:
                         tool_display=tool_display,
                         output=tool_result_text,
                         result=result.public_payload(),
+                        tool_exec_ms=round(tool_exec_ms, 2),
                     )
                     if tool_name == "context_compact" and result.status == "success" and result.data.get("compacted"):
                         yield self._emit_context_event(session, ContextEventType.Compacted, result.data)
@@ -1627,7 +1698,7 @@ class AgentEngine:
                         return
                     
                 if pending_compaction:
-                    compact_messages = [*system_messages, *session.messages]
+                    compact_messages = [*system_messages, *session.messages, *request_tail]
                     try:
                         compacted = await self._await_operation(session, run_id, context_pipeline.compact_session_async(session=session, llm_runtime=llm_runtime,
                             messages=compact_messages, turn_index=request_turn_index, tools=tools_for_estimation,
@@ -1641,14 +1712,16 @@ class AgentEngine:
                             turn_index=request_turn_index, kind="compaction_result"))
                         await session_service.persist_async(session)
                     else:
+                        await durable_io(history_store.update_attempt_telemetry, session.session_id, attempt_id,
+                                         {"compaction_triggered": True})
                         for context_event in compacted.events:
                             yield self._emit_context_event(session, context_event.type, context_event.payload)
-                context_pipeline.reset_reactive_retry(session)
+                await durable_io(context_pipeline.reset_reactive_retry, session)
                 continue
 
             last_tool_fingerprint = None
             stall_rounds = 0
-            context_pipeline.reset_reactive_retry(session)
+            await durable_io(context_pipeline.reset_reactive_retry, session)
 
             # 恢复逻辑: 模型产出了内容(思考或正文)但被截断或未给出可见正文时,
             # 持久化已有内容后进行有界续写；不重放已发布的输出。
@@ -1680,7 +1753,7 @@ class AgentEngine:
                     attempt_id=attempt_id,
                     status="incomplete",
                 )
-                store_service.touch_conversation(
+                await durable_io(store_service.touch_conversation,
                     session.session_id,
                     message_count=len(session.messages),
                 )
@@ -1694,7 +1767,7 @@ class AgentEngine:
                                          "kind": "continuation_notice", "run_id": run_id})
                 continuation_count += 1
                 next_continuation_of = attempt_id
-                context_pipeline.reset_reactive_retry(session)
+                await durable_io(context_pipeline.reset_reactive_retry, session)
                 continue
 
             final_answer = assistant_content
@@ -1719,7 +1792,7 @@ class AgentEngine:
                     attempt_id=attempt_id,
                     status="completed" if last_stop_reason == "stop" else "incomplete",
                 )
-                store_service.touch_conversation(
+                await durable_io(store_service.touch_conversation,
                     session.session_id,
                     message_count=len(session.messages),
                 )

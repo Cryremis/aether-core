@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { useAppPreferences, type AppLanguage, type AppTheme } from "../../i18n";
 
 type PersonalSettingsDialogProps = {
@@ -10,16 +11,22 @@ const themeOptions: AppTheme[] = ["system", "light", "dark"];
 const languageOptions: AppLanguage[] = ["zh-CN", "en-US"];
 
 export function PersonalSettingsDialog({ open, onClose, onLogout }: PersonalSettingsDialogProps) {
-  const { language, setLanguage, setTheme, t, theme, themeLocked, hideReasoning, setHideReasoning, notifyOnComplete, setNotifyOnComplete, notificationsSupported, notificationPermission } = useAppPreferences();
+  const { language, setLanguage, setTheme, t, theme, themeLocked, hideReasoning, setHideReasoning, notifyOnComplete, setNotifyOnComplete, notificationsSupported, notificationPermission, inferenceTelemetry, setInferenceTelemetry } = useAppPreferences();
+  const [inferenceHelpOpen, setInferenceHelpOpen] = useState(false);
 
   if (!open) return null;
 
+  const close = () => {
+    setInferenceHelpOpen(false);
+    onClose();
+  };
+
   return (
-    <div className="modal-backdrop personal-settings-backdrop" onClick={onClose}>
+    <div className="modal-backdrop personal-settings-backdrop" onClick={close}>
       <section className="llm-dialog settings-dialog" onClick={(e) => e.stopPropagation()}>
         <div className="settings-dialog__header">
           <h3>{t("settings.title")}</h3>
-          <button type="button" className="icon-button subtle" onClick={onClose} aria-label={t("settings.close")}>×</button>
+          <button type="button" className="icon-button subtle" onClick={close} aria-label={t("settings.close")}>×</button>
         </div>
         <div className="settings-dialog__body">
           {themeLocked ? null : (
@@ -73,6 +80,29 @@ export function PersonalSettingsDialog({ open, onClose, onLogout }: PersonalSett
               </button>
             </div>
           ) : null}
+          <div className="settings-row">
+            <div className="settings-row__label settings-row__label--with-help">
+              <span id="inference-setting-label">{t("settings.inferenceTelemetry")}</span>
+              <button type="button" className="settings-help-button" aria-label={t("settings.inferenceTelemetryHelp")}
+                aria-expanded={inferenceHelpOpen} aria-controls="inference-setting-hint"
+                onClick={() => setInferenceHelpOpen(!inferenceHelpOpen)} onBlur={() => setInferenceHelpOpen(false)}
+                onKeyDown={(event) => {
+                  if (event.key === "Escape" && inferenceHelpOpen) {
+                    event.stopPropagation();
+                    setInferenceHelpOpen(false);
+                  }
+                }}>?</button>
+              <span className="settings-help-popover" id="inference-setting-hint" hidden={!inferenceHelpOpen}>
+                {t("settings.inferenceTelemetryHint")}
+              </span>
+            </div>
+            <button type="button" role="switch" aria-checked={inferenceTelemetry}
+              aria-labelledby="inference-setting-label" aria-describedby="inference-setting-hint"
+              className={`toggle-switch ${inferenceTelemetry ? "on" : ""}`}
+              onClick={() => setInferenceTelemetry(!inferenceTelemetry)}>
+              <span className="toggle-switch__thumb" />
+            </button>
+          </div>
         </div>
         {onLogout ? (
           <div className="settings-dialog__footer">

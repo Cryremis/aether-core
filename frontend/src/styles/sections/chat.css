@@ -299,6 +299,21 @@
   color: var(--text-secondary);
 }
 
+.inference-metrics {
+  min-width: 0;
+  margin-left: 0;
+  padding-inline: 0;
+  border: 0;
+  flex-wrap: wrap;
+  gap: 2px 9px;
+  text-align: start;
+  cursor: pointer;
+}
+
+.inference-metrics > span { white-space: nowrap; }
+.inference-metrics > span:last-child { white-space: normal; overflow-wrap: anywhere; }
+.inference-metrics:focus-visible { opacity: 1; outline: 1px solid var(--accent); outline-offset: 2px; }
+
 .timestamp-badge {
   display: inline-flex;
   align-items: center;
@@ -323,6 +338,8 @@
   margin-left: 4px;
   min-height: 24px;
 }
+
+.assistant-sidecar--with-metrics { align-items: baseline; }
 
 .assistant-status-badge {
   display: inline-flex;

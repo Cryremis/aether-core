@@ -64,6 +64,10 @@ class Settings(BaseSettings):
     agent_waiting_input_timeout_seconds: int = Field(default=1800, ge=1)
     agent_waiting_input_sweep_interval_seconds: int = Field(default=60, ge=1)
     agent_run_event_retention_seconds: int = Field(default=86400, ge=0, le=315360000)
+    max_concurrent_agent_runs: int = Field(default=128, ge=1, le=4096)
+    max_concurrent_llm_requests_per_provider: int = Field(default=32, ge=1, le=1024)
+    llm_queue_timeout_seconds: float = Field(default=10, gt=0, le=300)
+    cache_friendly_prompt_mode: bool = False
     host_tool_timeout_seconds: int = 120
     tool_timeout_max_seconds: int = Field(default=1800, ge=1)
 

@@ -34,6 +34,7 @@ from app.core.logging import configure_logging
 from app.services.workspace_runtime_service import workspace_runtime_service
 from app.services.agent_run_service import agent_run_service
 from app.services.cross_chat_service import cross_chat_service
+from app.services.llm_client import llm_client
 from app.services.skill_service import skill_service
 from app.services.scheduling.scheduler import schedule_scheduler
 from app.services.store import store_service
@@ -46,21 +47,22 @@ store_service.initialize()
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    await agent_run_service.start_background_tasks()
-    await workspace_runtime_service.start_background_tasks()
-    if settings.scheduler_enabled:
-        await schedule_scheduler.start()
-    lifecycle_service.start()
-    await cross_chat_service.start()
-    try:
-        yield
-    finally:
-        await cross_chat_service.stop()
-        lifecycle_service.stop()
+    async with llm_client.lifespan():
+        await agent_run_service.start_background_tasks()
+        await workspace_runtime_service.start_background_tasks()
         if settings.scheduler_enabled:
-            await schedule_scheduler.stop()
-        await agent_run_service.stop_background_tasks()
-        await workspace_runtime_service.stop_background_tasks()
+            await schedule_scheduler.start()
+        lifecycle_service.start()
+        await cross_chat_service.start()
+        try:
+            yield
+        finally:
+            await cross_chat_service.stop()
+            lifecycle_service.stop()
+            if settings.scheduler_enabled:
+                await schedule_scheduler.stop()
+            await agent_run_service.stop_background_tasks()
+            await workspace_runtime_service.stop_background_tasks()
 
 
 app = FastAPI(title=settings.app_name, debug=settings.app_debug, lifespan=lifespan)

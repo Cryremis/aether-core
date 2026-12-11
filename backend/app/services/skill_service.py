@@ -73,21 +73,25 @@ class SkillService:
         )
 
     def build_environment_prompt(self, session: AgentSession) -> str:
-        context = bounded_host_context(session.host_context or {})
-        skill_listing = self._format_skill_listing(session)
+        return (f"## 宿主信息\n宿主名称: {session.host_name or 'AetherCore'}\n"
+                f"宿主上下文: {bounded_host_context(session.host_context or {})}\n\n"
+                f"{self.build_static_environment_prompt()}\n\n## 可用技能\n{self._format_skill_listing(session)}")
+
+    def build_static_environment_prompt(self) -> str:
         sandbox_paths = self._sandbox_path_map()
         return (
-            f"## 宿主信息\n宿主名称: {session.host_name or 'AetherCore'}\n"
-            f"宿主上下文: {context}\n\n"
             "## 沙箱路径约定\n"
             f"沙箱根目录: {sandbox_paths['root']}\n"
             f"技能目录: {sandbox_paths['skills']}\n"
             f"工作目录: {sandbox_paths['work']}\n"
             f"日志目录: {sandbox_paths['logs']}\n"
-            "所有工具中的相对路径，都应当优先按沙箱根目录解析；用户上传文件和你生成的文件统一位于 `work/` 下。\n\n"
-            "## 可用技能\n"
-            f"{skill_listing}"
+            "所有工具中的相对路径，都应当优先按沙箱根目录解析；用户上传文件和你生成的文件统一位于 `work/` 下。"
         )
+
+    def build_live_environment_prompt(self, session: AgentSession) -> str:
+        return (f"宿主：{session.host_name or 'AetherCore'}\n"
+                f"宿主观察资料（完整内容可用 host_context_read 按需读取）：{bounded_host_context(session.host_context or {}, max_chars=4000)}\n\n"
+                f"可用技能：\n{self._format_skill_listing(session)}")
 
     def _sandbox_path_map(self) -> dict[str, str]:
         return {

@@ -61,7 +61,12 @@ class HistoryStore:
                 manifest TEXT NOT NULL, response TEXT NOT NULL DEFAULT '{}',
                 status TEXT NOT NULL DEFAULT 'streaming',
                 committed INTEGER NOT NULL DEFAULT 0,
+                telemetry TEXT NOT NULL DEFAULT '{}',
                 PRIMARY KEY(session_id, attempt_id)
+            );
+            CREATE TABLE IF NOT EXISTS context_prefix_checkpoints (
+                session_id TEXT NOT NULL, cache_friendly INTEGER NOT NULL, snapshot TEXT NOT NULL,
+                PRIMARY KEY(session_id, cache_friendly)
             );
             CREATE TABLE IF NOT EXISTS audit_transcript_sources (
                 session_id TEXT PRIMARY KEY, snapshot_revision INTEGER NOT NULL,
@@ -79,10 +84,15 @@ class HistoryStore:
                 PRIMARY KEY(session_id, attempt_id)
             );
         """)
-        if "committed" not in {row[1] for row in conn.execute("PRAGMA table_info(context_attempts)")}:
+        conn.execute("BEGIN IMMEDIATE")
+        attempt_columns = {row[1] for row in conn.execute("PRAGMA table_info(context_attempts)")}
+        if "committed" not in attempt_columns:
             conn.execute("ALTER TABLE context_attempts ADD COLUMN committed INTEGER NOT NULL DEFAULT 0")
+        if "telemetry" not in attempt_columns:
+            conn.execute("ALTER TABLE context_attempts ADD COLUMN telemetry TEXT NOT NULL DEFAULT '{}'")
         conn.execute("""CREATE INDEX IF NOT EXISTS ix_context_attempts_uncommitted
             ON context_attempts(session_id) WHERE committed=0""")
+        conn.commit()
 
     @retry_sqlite(reconcile_commit=True)
     def capture(self, session_id: str, payload: dict[str, Any], *, expected_revision: int | None = None) -> int:
@@ -261,7 +271,7 @@ class HistoryStore:
                   "effective_parameters", "budget", "input_message_refs", "excluded_messages")
         items = []
         with store_service._connect() as conn:
-            sql = "SELECT rowid AS cursor,attempt_id,manifest,response,status,committed FROM context_attempts WHERE session_id=?"
+            sql = "SELECT rowid AS cursor,attempt_id,manifest,response,status,committed,telemetry FROM context_attempts WHERE session_id=?"
             parameters = [session_id]
             if before is not None:
                 sql += " AND rowid<?"
@@ -278,6 +288,7 @@ class HistoryStore:
                 items.append({**{key: manifest[key] for key in fields if key in manifest},
                     "cursor": int(row["cursor"]), "attempt_id": row["attempt_id"],
                     "status": row["status"], "committed": bool(row["committed"]),
+                    "telemetry": json.loads(row["telemetry"]),
                     "usage": numeric_usage(usage) if isinstance(usage, dict) else {},
                     "stop_reason": response.get("stop_reason") or response.get("finish_reason"),
                     "content_chars": len(response.get("content") or ""),
@@ -298,6 +309,7 @@ class HistoryStore:
             conn.execute("DELETE FROM context_snapshots WHERE session_id=?", (session_id,))
             conn.execute("DELETE FROM context_tool_executions WHERE session_id=?", (session_id,))
             conn.execute("DELETE FROM context_attempts WHERE session_id=?", (session_id,))
+            conn.execute("DELETE FROM context_prefix_checkpoints WHERE session_id=?", (session_id,))
             for table in ("audit_transcript_sources", "audit_transcript_heads", "audit_transcript_items", "audit_attempt_versions"):
                 conn.execute(f"DELETE FROM {table} WHERE session_id=?", (session_id,))
 
@@ -336,10 +348,62 @@ class HistoryStore:
         return result
 
     @retry_sqlite
-    def start_attempt(self, session_id: str, attempt_id: str, manifest: dict) -> None:
+    def start_attempt(self, session_id: str, attempt_id: str, manifest: dict, *,
+                      prefix: dict | None = None, cache_friendly: bool = False) -> dict:
+        from app.services.context.inference_telemetry import compare_prefix
+
+        telemetry: dict = {}
         with store_service._connect(independent=True) as conn:
-            conn.execute("INSERT INTO context_attempts(session_id,attempt_id,manifest) VALUES(?,?,?)",
-                         (session_id, attempt_id, json.dumps(manifest, ensure_ascii=False)))
+            if prefix is not None:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute("SELECT snapshot FROM context_prefix_checkpoints WHERE session_id=? AND cache_friendly=?",
+                                   (session_id, cache_friendly)).fetchone()
+                telemetry = {**compare_prefix(json.loads(row["snapshot"]) if row else None, prefix),
+                             "cache_friendly_prompt_mode": cache_friendly, "trace_id": manifest.get("trace_id")}
+                conn.execute("""
+                    INSERT INTO context_prefix_checkpoints(session_id,cache_friendly,snapshot) VALUES(?,?,?)
+                    ON CONFLICT(session_id,cache_friendly) DO UPDATE SET snapshot=excluded.snapshot
+                """, (session_id, cache_friendly, json.dumps(prefix, separators=(",", ":"))))
+            conn.execute("INSERT INTO context_attempts(session_id,attempt_id,manifest,telemetry) VALUES(?,?,?,?)",
+                         (session_id, attempt_id, json.dumps(manifest, ensure_ascii=False), json.dumps(telemetry)))
+        return telemetry
+
+    @retry_sqlite
+    def update_attempt_telemetry(self, session_id: str, attempt_id: str, values: dict) -> None:
+        with store_service._connect(independent=True) as conn:
+            conn.execute("""
+                UPDATE context_attempts SET telemetry=json_patch(telemetry,?) WHERE session_id=? AND attempt_id=?
+            """, (json.dumps(values), session_id, attempt_id))
+
+    @retry_sqlite
+    def inference_attempts(self, session_id: str, *, limit: int = 250, before: int | None = None) -> dict:
+        with store_service._connect() as conn:
+            rows = conn.execute("""
+                SELECT rowid AS cursor, attempt_id, status, telemetry,
+                    json_extract(manifest,'$.run_id') AS run_id, json_extract(manifest,'$.turn_index') AS turn_index,
+                    json_extract(manifest,'$.model') AS model
+                FROM context_attempts WHERE session_id=? AND rowid < ? AND telemetry != '{}'
+                ORDER BY rowid DESC LIMIT ?
+            """, (session_id, before if before is not None else 2**63 - 1, limit + 1)).fetchall()
+        items = [{**dict(row), "telemetry": json.loads(row["telemetry"])} for row in rows[:limit]]
+        return {"items": items, "next_before": items[-1]["cursor"] if len(rows) > limit else None}
+
+    @retry_sqlite
+    def inference_summary(self, session_id: str) -> list[dict]:
+        with store_service._connect() as conn:
+            rows = conn.execute("""
+                SELECT json_extract(telemetry,'$.cache_friendly_prompt_mode') AS mode,
+                       COUNT(*) AS attempts, COUNT(json_extract(telemetry,'$.ttft_ms')) AS ttft_samples,
+                       TOTAL(json_extract(telemetry,'$.ttft_ms')) AS ttft_total,
+                       CAST(TOTAL(json_extract(telemetry,'$.prompt_tokens')) AS INTEGER) AS prompt,
+                       CAST(TOTAL(json_extract(telemetry,'$.cached_tokens')) AS INTEGER) AS cached,
+                       TOTAL(json_extract(telemetry,'$.llm_e2e_ms')) AS model,
+                       TOTAL(json_extract(telemetry,'$.tool_exec_ms')) AS tools,
+                       TOTAL(json_extract(telemetry,'$.queue_db_overhead_ms')) AS overhead
+                FROM context_attempts WHERE session_id=? AND telemetry != '{}'
+                GROUP BY mode
+            """, (session_id,)).fetchall()
+        return [dict(row) for row in rows]
 
     @retry_sqlite
     def restore_reasoning(self, session, config) -> bool:

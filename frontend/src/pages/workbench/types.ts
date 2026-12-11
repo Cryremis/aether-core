@@ -70,6 +70,7 @@ export type TranscriptMessage =
   | {
       id: string;
       role: "assistant";
+      runId?: string;
       blocks: AssistantBlock[];
       elapsedMs: number | null;
       streaming: boolean;

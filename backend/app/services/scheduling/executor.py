@@ -4,7 +4,8 @@ import asyncio
 from datetime import datetime, timezone
 from typing import Any
 
-from app.services.agent_run_service import agent_run_service
+from app.services.agent_run_service import AgentRunBusy, AgentRunCapacity, agent_run_service
+from app.services.durable_io import durable_io, finish_on_cancel
 from app.services.platform_baseline_service import platform_baseline_service
 from app.services.scheduling.errors import ScheduleError
 from app.services.scheduling.service import schedule_service
@@ -17,28 +18,30 @@ class ScheduleExecutor:
 
     async def execute(self, run: dict[str, Any]) -> None:
         run_id = str(run["run_id"])
-        task = run.get("task") or store_service.get_schedule_task(str(run["task_id"]))
+        owner = str(run["lease_owner"])
+        task = run.get("task")
         agent_run_id: str | None = None
-        session_id: str | None = None
-        if task is None:
-            store_service.finish_schedule_run(
-                run_id, status="failed", error="定时任务不存在"
-            )
-            return
+        session = None
+
+        async def finish(status: str, **fields: Any) -> None:
+            await durable_io(store_service.finish_schedule_run, run_id, lease_owner=owner, status=status, **fields)
+
         try:
-            session = self._prepare_session(task)
+            if task is None:
+                await finish("failed", error="定时任务不存在")
+                return
+            session = await durable_io(self._prepare_session, task)
             if session is None:
-                store_service.finish_schedule_run(
-                    run_id,
-                    status="skipped",
+                await finish(
+                    "skipped",
                     error="目标会话正在执行其他任务",
                     result_summary="按 skip 策略跳过本次触发",
                 )
                 return
 
             message = f"[定时任务：{task['title']}]\n\n{task['prompt']}"
-            agent_run_id = await self._start_with_policy(session, message, task, run_id)
-            session_id = session.session_id
+            agent_run_id = await self._start_with_policy(session, message, task, run_id, owner,
+                                                         datetime.fromisoformat(run["created_at"]))
             final_run = await self._wait_with_timeout(
                 agent_run_id, int(task["timeout_seconds"])
             )
@@ -47,9 +50,8 @@ class ScheduleExecutor:
                 "timed_out" if status == "timed_out" else "failed"
             )
             result_summary = self._result_summary(final_run)
-            store_service.finish_schedule_run(
-                run_id,
-                status=schedule_status,
+            await finish(
+                schedule_status,
                 session_id=session.session_id,
                 conversation_id=session.conversation_id,
                 agent_run_id=agent_run_id,
@@ -57,21 +59,15 @@ class ScheduleExecutor:
                 result_summary=result_summary,
             )
         except asyncio.CancelledError:
-            if agent_run_id and session_id:
-                session = session_service.get_or_create(session_id)
-                await agent_run_service.cancel_run(session, agent_run_id)
-            store_service.finish_schedule_run(
-                run_id,
-                status="cancelled",
-                error="调度器停止，执行已取消",
-            )
+            async def settle() -> None:
+                if agent_run_id is not None and session is not None:
+                    await agent_run_service.cancel_run(session, agent_run_id)
+                await finish("cancelled", error="调度器停止，执行已取消")
+
+            await finish_on_cancel(settle())
             raise
         except Exception as exc:  # noqa: BLE001 - 后台执行必须捕获所有异常并落终态
-            store_service.finish_schedule_run(
-                run_id,
-                status="failed",
-                error=f"{type(exc).__name__}: {exc}",
-            )
+            await finish("failed", error=f"{type(exc).__name__}: {exc}")
 
     def _prepare_session(self, task: dict[str, Any]) -> Any | None:
         if str(task["target_mode"]) == "existing_session":
@@ -121,21 +117,29 @@ class ScheduleExecutor:
         return session
 
     async def _start_with_policy(
-        self, session: Any, message: str, task: dict[str, Any], run_id: str
+        self, session: Any, message: str, task: dict[str, Any], run_id: str, owner: str, queued_at: datetime,
     ) -> str:
         timeout = int(task["timeout_seconds"])
         deadline = asyncio.get_running_loop().time() + timeout
+
+        async def link(agent_run_id: str, _cursor: int) -> None:
+            linked = await durable_io(store_service.link_schedule_agent_run, run_id, owner, agent_run_id,
+                                      session.session_id, session.conversation_id)
+            if not linked:
+                raise ScheduleError("调度租约已失效")
+            if session.active_run_view:
+                session.active_run_view["scheduled_queue_ms"] = max(0, round((datetime.now(timezone.utc) - queued_at).total_seconds() * 1000))
+
         while True:
             try:
                 return await agent_run_service.start_chat_run(
                     session,
                     message,
                     idempotency_key=f"schedule:{task['task_id']}:{run_id}",
+                    on_admitted_async=link,
                 )
-            except RuntimeError as exc:
-                if "当前会话已有执行中的任务" not in str(exc):
-                    raise
-                if str(task["concurrency_policy"]) != "queue":
+            except AgentRunBusy as exc:
+                if not isinstance(exc, AgentRunCapacity) and str(task["concurrency_policy"]) != "queue":
                     raise ScheduleError("目标会话忙碌，任务被跳过") from exc
                 if asyncio.get_running_loop().time() >= deadline:
                     raise TimeoutError("等待目标会话空闲超时") from exc

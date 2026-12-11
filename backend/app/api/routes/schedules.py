@@ -91,9 +91,9 @@ def create_schedule(
 
 
 @router.get("/health")
-def scheduler_health(auth: AuthContext = Depends(get_auth_context)) -> ApiResponse:
+async def scheduler_health(auth: AuthContext = Depends(get_auth_context)) -> ApiResponse:
     _identity(auth)
-    return ApiResponse(data=schedule_scheduler.health())
+    return ApiResponse(data=await schedule_scheduler.health())
 
 
 @router.get("/{task_id}")

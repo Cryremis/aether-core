@@ -3509,11 +3509,45 @@ class StoreService:
         return {**run, "task": task}
 
     @retry_sqlite
+    def schedule_queue_stats(self) -> dict[str, int | float | None]:
+        with self._connect() as conn:
+            row = conn.execute("""
+                SELECT COUNT(*) AS queued, MIN(r.created_at) AS oldest
+                FROM scheduled_task_runs r JOIN scheduled_tasks t ON t.task_id = r.task_id
+                WHERE r.status = 'queued' AND t.status != 'archived'
+            """).fetchone()
+        oldest = datetime.fromisoformat(row["oldest"]) if row["oldest"] else None
+        return {"queued": row["queued"], "oldest_queued_age_s":
+                max(0.0, (datetime.now(timezone.utc) - oldest).total_seconds()) if oldest else None}
+
+    @retry_sqlite
+    def renew_schedule_run_lease(self, run_id: str, lease_owner: str, expires_at: str) -> bool:
+        now = utcnow_iso()
+        with self._connect() as conn:
+            result = conn.execute("""
+                UPDATE scheduled_task_runs SET lease_expires_at = ?, updated_at = ?
+                WHERE run_id = ? AND lease_owner = ? AND status = 'running' AND lease_expires_at > ?
+            """, (expires_at, now, run_id, lease_owner, now))
+        return result.rowcount == 1
+
+    @retry_sqlite
+    def link_schedule_agent_run(self, run_id: str, lease_owner: str, agent_run_id: str,
+                                session_id: str, conversation_id: str | None) -> bool:
+        now = utcnow_iso()
+        with self._connect() as conn:
+            result = conn.execute("""
+                UPDATE scheduled_task_runs SET agent_run_id = ?, session_id = ?, conversation_id = ?, updated_at = ?
+                WHERE run_id = ? AND lease_owner = ? AND status = 'running' AND lease_expires_at > ?
+            """, (agent_run_id, session_id, conversation_id, now, run_id, lease_owner, now))
+        return result.rowcount == 1
+
+    @retry_sqlite
     def finish_schedule_run(
         self,
         run_id: str,
         *,
         status: str,
+        lease_owner: str,
         session_id: str | None = None,
         conversation_id: str | None = None,
         agent_run_id: str | None = None,
@@ -3547,7 +3581,7 @@ class StoreService:
                 SET status = ?, session_id = ?, conversation_id = ?, agent_run_id = ?,
                     finished_at = ?, duration_ms = ?, error = ?, result_summary = ?,
                     lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
-                WHERE run_id = ? AND status = 'running'
+                WHERE run_id = ? AND lease_owner = ? AND status = 'running' AND lease_expires_at > ?
                 """,
                 (
                     status,
@@ -3560,11 +3594,13 @@ class StoreService:
                     result_summary,
                     now,
                     run_id,
+                    lease_owner,
+                    now,
                 ),
             )
             if cursor.rowcount == 0:
                 conn.rollback()
-                return self.get_schedule_run(run_id)
+                return None
 
             succeeded = status == "succeeded"
             if succeeded:
@@ -3599,29 +3635,32 @@ class StoreService:
         return self.get_schedule_run(run_id)
 
     @retry_sqlite
-    def recover_expired_schedule_run_leases(self) -> int:
+    def recover_expired_schedule_run_leases(self) -> list[dict[str, Any]]:
         now = utcnow_iso()
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             expired = conn.execute(
                 """
-                SELECT DISTINCT task_id FROM scheduled_task_runs
+                SELECT run_id, task_id, session_id, agent_run_id FROM scheduled_task_runs
                 WHERE status = 'running'
                   AND lease_expires_at IS NOT NULL
-                  AND lease_expires_at < ?
+                  AND lease_expires_at <= ?
                 """,
                 (now,),
             ).fetchall()
-            task_ids = [str(row["task_id"]) for row in expired]
-            cursor = conn.execute(
+            if not expired:
+                return []
+            conn.execute(
                 """
                 UPDATE scheduled_task_runs
                 SET status = 'failed', error = ?, finished_at = ?, lease_owner = NULL,
                     lease_expires_at = NULL, updated_at = ?
-                WHERE status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?
+                WHERE status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?
                 """,
                 ("执行租约过期，调度器已终止该次执行", now, now, now),
             )
-            for task_id in task_ids:
+            for row in expired:
+                task_id = row["task_id"]
                 conn.execute(
                     """
                     UPDATE scheduled_tasks
@@ -3639,7 +3678,19 @@ class StoreService:
                     """,
                     (now, now, task_id),
                 )
-            return cursor.rowcount
+            return [dict(row) for row in expired]
+
+    @retry_sqlite
+    def list_expired_schedule_agents(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("""
+                SELECT r.agent_run_id, a.session_id FROM scheduled_task_runs r
+                JOIN agent_runs a ON a.run_id = r.agent_run_id
+                WHERE r.status = 'failed' AND r.error = '执行租约过期，调度器已终止该次执行'
+                  AND a.status IN ('queued', 'running', 'waiting_input')
+                ORDER BY r.finished_at LIMIT 128
+            """).fetchall()
+        return [dict(row) for row in rows]
 
     @retry_sqlite
     def list_destroyed_subagent_ids_for_session(self, session_id: str) -> set[str]:

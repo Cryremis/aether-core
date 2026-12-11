@@ -67,6 +67,7 @@ class AgentEvent(BaseModel):
         "context_compaction_progress",
         "context_recovered",
         "context_blocked",
+        "inference_telemetry",
         "result",
         "completed",
         "error",

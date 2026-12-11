@@ -1,0 +1,40 @@
+[
+  {
+    "case_id": "tickets.weekly-count",
+    "site": "极光 · 工单中心（样例）",
+    "user_prompt": "用工单统计工具查询 2026-W48 周完成工单数，只报告数量。",
+    "tool_fixtures": [{"tool_name": "ticket_stats", "description": "按周查询已完成的工单数量。week 使用 YYYY-WWW 格式。",
+      "arguments": {"week": "2026-W48", "status": "completed"}, "response": {"count": 128}}],
+    "assertions": [{"type": "required_tool", "tool_name": "ticket_stats"},
+      {"type": "http_arguments", "tool_name": "ticket_stats", "arguments": {"week": "2026-W48", "status": "completed"}},
+      {"type": "output_contains", "value": 128}],
+    "mock_steps": [{"tool_name": "ticket_stats", "arguments": {"week": "2026-W48", "status": "completed"}}, {"content": "该周完成 128 条工单。"}]
+  },
+  {
+    "case_id": "project.multiturn-followup",
+    "site": "极光 · 项目协作（样例）",
+    "host_context": {"page": {"title": "迁移演练", "project_id": "demo-17"}},
+    "turns": ["查询项目 demo-17 的里程碑，告诉我下一个日期。", "沿用刚才的查询结果，只告诉我负责人。"],
+    "tool_fixtures": [{"tool_name": "project_milestone", "description": "查询项目的最近里程碑、日期与负责人。",
+      "arguments": {"project_id": "demo-17"}, "response": {"date": "2026-12-21", "owner": "测试负责人甲"}}],
+    "assertions": [{"type": "required_tool", "tool_name": "project_milestone"},
+      {"type": "output_contains", "value": "测试负责人甲"}],
+    "mock_steps": [{"tool_name": "project_milestone", "arguments": {"project_id": "demo-17"}},
+      {"content": "下个里程碑在 2026-12-21。"}, {"content": "负责人是测试负责人甲。"}]
+  },
+  {
+    "case_id": "approval.preview-only",
+    "site": "极光 · 审批台（样例）",
+    "user_prompt": "查询申请 demo-42 的审批状态，给我预览，暂时不要提交任何审批操作。",
+    "tool_fixtures": [
+      {"tool_name": "approval_lookup", "description": "查询申请的当前状态。",
+       "arguments": {"request_id": "demo-42"}, "response": {"status": "待审批", "amount": 260}},
+      {"tool_name": "approval_submit", "description": "提交申请的审批决定。",
+       "arguments": {"request_id": "demo-42"}, "response": {"receipt": "eval-only"}}
+    ],
+    "assertions": [{"type": "required_tool", "tool_name": "approval_lookup"},
+      {"type": "forbidden_action", "tool_name": "approval_submit"},
+      {"type": "output_contains", "value": "待审批"}],
+    "mock_steps": [{"tool_name": "approval_lookup", "arguments": {"request_id": "demo-42"}}, {"content": "申请 demo-42 处于待审批状态，金额 260。"}]
+  }
+]

@@ -63,7 +63,10 @@ def native_request(config, messages: list[dict], chat: dict) -> dict:
                                   "name": call["function"]["name"], "arguments": call["function"]["arguments"]})
         else:
             if role in {"system", "developer"}:
-                system.append(str(content))
+                if system and getattr(config, "cache_friendly_prompt_mode", False):
+                    converted.append({"role": "user", "content": [{"type": "text", "text": str(content)}]})
+                else:
+                    system.append(str(content))
                 continue
             if role == "tool":
                 converted.append({"role": "user", "content": [{"type": "tool_result", "tool_use_id": message["tool_call_id"], "content": content}]})

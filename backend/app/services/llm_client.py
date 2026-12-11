@@ -1,11 +1,16 @@
 # backend/app/services/llm_client.py
 from __future__ import annotations
 
+import asyncio
 import json
 import hashlib
+import logging
 import uuid
 from time import perf_counter
+from contextlib import aclosing, asynccontextmanager
 from typing import Any, AsyncGenerator
+from urllib.parse import urlsplit
+from weakref import WeakValueDictionary
 
 import httpx
 
@@ -14,10 +19,55 @@ from app.core.llm_protocol import RUNTIME_CONTROL_FIELDS
 from app.core.model_errors import ModelOutputLimitError, ModelStreamError, retryable_stream_error
 from app.services.llm_config_service import RuntimeLlmConfig
 from app.services.context.provider_adapters import NativeStream, native_message, native_request
+from app.services.context.inference_telemetry import AttemptTiming, attempt_timing
+from app.services.durable_io import durable_io
+
+
+logger = logging.getLogger(__name__)
 
 
 class LlmClient:
     """Chat Completions、Responses 与 Messages 协议客户端。"""
+
+    def __init__(self) -> None:
+        self._clients: dict[asyncio.AbstractEventLoop, httpx.AsyncClient] = {}
+        self._provider_slots = WeakValueDictionary()
+
+    @staticmethod
+    def _new_client(transport: httpx.AsyncBaseTransport | None = None) -> httpx.AsyncClient:
+        return httpx.AsyncClient(timeout=settings.llm_timeout_seconds, verify=settings.llm_ssl_verify,
+                                 transport=transport,
+                                 limits=httpx.Limits(max_connections=settings.max_concurrent_agent_runs,
+                                                     max_keepalive_connections=32, keepalive_expiry=60))
+
+    @asynccontextmanager
+    async def lifespan(self, *, transport: httpx.AsyncBaseTransport | None = None):
+        loop = asyncio.get_running_loop()
+        async with self._new_client(transport) as client:
+            self._clients[loop] = client
+            try:
+                yield
+            finally:
+                self._clients.pop(loop, None)
+
+    @asynccontextmanager
+    async def _connection(self, endpoint: str):
+        loop = asyncio.get_running_loop()
+        origin = urlsplit(endpoint).netloc.casefold()
+        slots = self._provider_slots.setdefault((loop, origin), asyncio.Semaphore(settings.max_concurrent_llm_requests_per_provider))
+        try:
+            await asyncio.wait_for(slots.acquire(), settings.llm_queue_timeout_seconds)
+        except TimeoutError as exc:
+            raise httpx.PoolTimeout("模型供应商并发已满，等待超时") from exc
+        try:
+            client = self._clients.get(loop)
+            if client is None:
+                async with self._new_client() as temporary_client:
+                    yield temporary_client
+            else:
+                yield client
+        finally:
+            slots.release()
 
     def _resolve_effort(self, requested: str | int, supported: list[str]) -> str | int | None:
         """只发送明确支持的力度，不静默映射成另一种思考模式。"""
@@ -368,18 +418,22 @@ class LlmClient:
             ) from exc
 
     async def _post_json(self, config: RuntimeLlmConfig, payload: dict[str, Any], *, endpoint: str | None = None) -> dict[str, Any]:
+        url = endpoint or self._endpoint(config)
         started = perf_counter()
+        timing = AttemptTiming(start=started)
         trace = config.trace_context
         attempt_id = f"attempt_{uuid.uuid4().hex}" if trace.get("session_id") else None
         if attempt_id:
             from app.services.context.history_store import history_store
-            history_store.start_attempt(trace["session_id"], attempt_id, {
+            await durable_io(history_store.start_attempt, trace["session_id"], attempt_id, {
                 **trace, "model": config.model, "api_format": config.api_format,
                 "request_hash": hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest(),
                 "output_limit": self.output_limit(config), "estimated_input_tokens": self.estimate_payload_tokens(config, payload)})
         try:
-            async with httpx.AsyncClient(timeout=settings.llm_timeout_seconds, verify=settings.llm_ssl_verify) as client:
-                response = await client.post(endpoint or self._endpoint(config), headers=self._headers(config), json=payload)
+            async with self._connection(url) as client:
+                timing.request_started = perf_counter()
+                response = await client.post(url, headers=self._headers(config), json=payload)
+                timing.request_finished = perf_counter()
                 self._raise_for_status_with_detail(response)
                 try:
                     data = response.json()
@@ -387,10 +441,12 @@ class LlmClient:
                     raise ModelStreamError("模型返回了无法解析的 JSON 响应") from exc
                 if not isinstance(data, dict):
                     raise ModelStreamError("模型响应必须是 JSON 对象")
+                if isinstance(data.get("usage"), dict):
+                    timing.usage = data["usage"]
             if attempt_id:
                 choices = data.get("choices")
                 first_choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
-                history_store.save_attempt(trace["session_id"], attempt_id,
+                await durable_io(history_store.save_attempt, trace["session_id"], attempt_id,
                     {"usage": data.get("usage") or {}, "api_status": data.get("status"),
                      "finish_reason": first_choice.get("finish_reason") or data.get("stop_reason"),
                      "elapsed_ms": round((perf_counter() - started) * 1000),
@@ -398,10 +454,19 @@ class LlmClient:
             return data
         except BaseException as exc:
             if attempt_id:
-                history_store.save_attempt(trace["session_id"], attempt_id, {
+                await durable_io(history_store.save_attempt, trace["session_id"], attempt_id, {
                     "error_type": type(exc).__name__, "elapsed_ms": round((perf_counter() - started) * 1000),
                 }, "failed")
             raise
+        finally:
+            if attempt_id:
+                try:
+                    await durable_io(history_store.update_attempt_telemetry, trace["session_id"], attempt_id,
+                                     {**timing.metrics(), "trace_id": trace.get("trace_id") or trace.get("run_id"),
+                                      "cache_friendly_prompt_mode": config.cache_friendly_prompt_mode,
+                                      "compaction_triggered": "compaction" in str(trace.get("purpose"))})
+                except Exception:
+                    logger.exception("Failed to persist inference metrics for attempt %s", attempt_id)
 
     async def compact_native(self, config: RuntimeLlmConfig, messages: list[dict[str, Any]]) -> dict[str, Any]:
         if config.api_format != "openai-responses":
@@ -426,9 +491,13 @@ class LlmClient:
         payload: dict[str, Any],
     ) -> AsyncGenerator[dict[str, Any], None]:
         finished = False
+        url = self._endpoint(config)
+        timing = attempt_timing.get()
         try:
-            async with httpx.AsyncClient(timeout=settings.llm_timeout_seconds, verify=settings.llm_ssl_verify) as client:
-                async with client.stream("POST", self._endpoint(config), headers=self._headers(config), json=payload) as response:
+            async with self._connection(url) as client:
+                if timing is not None:
+                    timing.request_started = perf_counter()
+                async with client.stream("POST", url, headers=self._headers(config), json=payload) as response:
                     if response.is_error:
                         await response.aread()
                         self._raise_for_status_with_detail(response)
@@ -456,6 +525,9 @@ class LlmClient:
             if finished and retryable_stream_error(exc):
                 return
             raise
+        finally:
+            if timing is not None:
+                timing.request_finished = perf_counter()
 
     async def _sse_frames(self, response):
         from app.services.context.stream_parser import SseDataDecoder
@@ -523,12 +595,13 @@ class LlmClient:
         payload = prepared_payload if prepared_payload is not None else self._payload(config, messages, tools, stream=True, reasoning_effort=reasoning_effort)
         native_stream = NativeStream(config) if config.api_format != "openai-compatible" else None
         try:
-            async for item in self._stream_request(config, payload):
-                if native_stream:
-                    for decoded in native_stream.decode(item):
-                        yield decoded
-                else:
-                    yield item
+            async with aclosing(self._stream_request(config, payload)) as stream:
+                async for item in stream:
+                    if native_stream:
+                        for decoded in native_stream.decode(item):
+                            yield decoded
+                    else:
+                        yield item
         except (RuntimeError, ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
             raise ModelStreamError(str(exc)) from exc
 

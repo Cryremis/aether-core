@@ -6,9 +6,11 @@ import json
 import logging
 import threading
 import uuid
+from collections import deque
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 from weakref import WeakValueDictionary
 
 from app.runtime.engine import agent_engine
@@ -38,16 +40,21 @@ class LiveRunState:
     session_id: str
     task: asyncio.Task[None]
     subscribers: set[asyncio.Queue[AgentEvent | None]] = field(default_factory=set)
-    history: list[AgentEvent] = field(default_factory=list)
+    history: deque[AgentEvent] = field(default_factory=lambda: deque(maxlen=COMPAT_EVENT_HISTORY_LIMIT))
     completed: bool = False
 
 
 HOST_EVENT_QUEUE_LIMIT = 4096
+COMPAT_EVENT_HISTORY_LIMIT = 256
 RUN_EVENT_PRUNE_BATCHES_PER_SWEEP = 32
 
 
 class AgentRunBusy(RuntimeError):
     """Another run owns this session."""
+
+
+class AgentRunCapacity(AgentRunBusy):
+    """The process has reached its configured admission limit."""
 
 
 class ElicitationResumeConflict(AgentRunBusy):
@@ -64,6 +71,8 @@ class AgentRunService:
         self._runs: dict[str, LiveRunState] = {}
         self._session_runs: dict[str, str] = {}
         self._lock = asyncio.Lock()
+        self._session_locks = WeakValueDictionary()
+        self._chat_admissions: dict[str, asyncio.Event] = {}
         self._publish_locks = WeakValueDictionary()
         self._resume_admissions: dict[str, asyncio.Event] = {}
         self._pending_run_failures: dict[str, tuple[str, str]] = {}
@@ -156,6 +165,27 @@ class AgentRunService:
         else:
             self._pending_run_failures.pop(run_id, None)
 
+    def _check_run_capacity(self) -> None:
+        if len(self._runs) + len(self._chat_admissions) + len(self._resume_admissions) >= settings.max_concurrent_agent_runs:
+            raise AgentRunCapacity("当前 Agent 已达到运行并发上限，请稍后重试。")
+
+    @asynccontextmanager
+    async def _admit_chat(self, session_id: str, *, replayable: bool):
+        lock = self._session_locks.setdefault(session_id, asyncio.Lock())
+        if lock.locked() and not replayable:
+            raise AgentRunBusy("当前会话已有执行中的任务，请等待当前任务结束后再继续。")
+        async with lock:
+            if session_id in self._session_runs:
+                raise AgentRunBusy("当前会话已有执行中的任务，请等待当前任务结束后再继续。")
+            self._check_run_capacity()
+            ready = asyncio.Event()
+            self._chat_admissions[session_id] = ready
+            try:
+                yield
+            finally:
+                self._chat_admissions.pop(session_id, None)
+                ready.set()
+
     @lifecycle_service.admitted("run_admission")
     async def start_chat_run(
         self,
@@ -173,38 +203,22 @@ class AgentRunService:
         emit_started: bool = False,
         before_admission: Callable[[], None] | None = None,
         on_admitted: Callable[[str, int], None] | None = None,
+        on_admitted_async: Callable[[str, int], Awaitable[None]] | None = None,
     ) -> str:
-        async with self._lock:
-            existing_run_id = self._session_runs.get(session.session_id)
-            if existing_run_id and existing_run_id in self._runs:
-                raise AgentRunBusy("当前会话已有执行中的任务，请等待当前任务结束后再继续。")
+        admitted_at = asyncio.get_running_loop().time()
+        async with self._admit_chat(session.session_id, replayable=on_admitted is not None):
             # 内存状态只覆盖当前进程；数据库状态是跨进程、跨重启的最终并发护栏。
-            active = store_service.get_active_agent_run_for_session(session.session_id)
+            active = await asyncio.to_thread(store_service.get_active_agent_run_for_session, session.session_id)
             if active is not None and active["run_id"] in self._pending_run_failures:
                 await self._retry_run_failure(active["run_id"])
-                active = store_service.get_active_agent_run_for_session(session.session_id)
+                active = await asyncio.to_thread(store_service.get_active_agent_run_for_session, session.session_id)
             if active is not None:
                 raise AgentRunBusy("当前会话已有执行中的任务，请等待当前任务结束后再继续。")
             if before_admission is not None:
-                before_admission()
+                await durable_io(before_admission)
 
             run_id = f"run_{uuid.uuid4().hex}"
             started_at = _utcnow_iso()
-            store_service.create_agent_run(
-                run_id=run_id,
-                session_id=session.session_id,
-                conversation_id=session.conversation_id,
-                parent_run_id=parent_run_id,
-                agent_kind=agent_kind,
-                status="running",
-                request={
-                    "message": message,
-                    "client_message_id": client_message_id,
-                    "reasoning_effort": reasoning_effort,
-                    "idempotency_key": idempotency_key,
-                },
-                idempotency_key=idempotency_key,
-            )
             session.active_run_view = {
                 "run_id": run_id,
                 "session_id": session.session_id,
@@ -221,10 +235,20 @@ class AgentRunService:
                 },
             }
             try:
+                await durable_io(
+                    store_service.create_agent_run,
+                    run_id=run_id, session_id=session.session_id, conversation_id=session.conversation_id,
+                    parent_run_id=parent_run_id, agent_kind=agent_kind, trace_id=run_id, status="running",
+                    request={"message": message, "client_message_id": client_message_id,
+                             "reasoning_effort": reasoning_effort, "idempotency_key": idempotency_key},
+                    idempotency_key=idempotency_key,
+                )
                 if session.conversation_id:
-                    store_service.set_conversation_last_run(session.conversation_id, run_id)
+                    await durable_io(store_service.set_conversation_last_run, session.conversation_id, run_id)
                 if on_admitted is not None:
                     on_admitted(run_id, 0)
+                if on_admitted_async is not None:
+                    await on_admitted_async(run_id, 0)
                 await session_service.persist_async(session)
             except (Exception, asyncio.CancelledError):
                 session.active_run_view = None
@@ -232,6 +256,7 @@ class AgentRunService:
                                                                 interrupt_point="run_start_persist_failed"))
                 raise
 
+            session.active_run_view["admission_ms"] = round((asyncio.get_running_loop().time() - admitted_at) * 1000)
             task = lifecycle_service.create_task(
                 self._drive_run(
                     run_id,
@@ -280,6 +305,7 @@ class AgentRunService:
                 async with self._lock:
                     if self._session_runs.get(session.session_id) is not None:
                         raise ElicitationResumeConflict("当前会话已有执行中的任务，请等待当前任务结束后再继续。")
+                    self._check_run_capacity()
                     if before_admission is not None:
                         before_admission()
                     timeout = settings.agent_waiting_input_timeout_seconds
@@ -395,22 +421,22 @@ class AgentRunService:
         return run_id, 0
 
     async def subscribe(self, run_id: str, *, replay_history: bool = True) -> asyncio.Queue[AgentEvent | None]:
+        queue: asyncio.Queue[AgentEvent | None] = asyncio.Queue(maxsize=COMPAT_EVENT_HISTORY_LIMIT + 1)
         async with self._lock:
             state = self._runs.get(run_id)
             if state is not None:
-                queue: asyncio.Queue[AgentEvent | None] = asyncio.Queue()
                 state.subscribers.add(queue)
-                history = list(state.history) if replay_history else []
-                for item in history:
-                    await queue.put(item)
+                if replay_history:
+                    for item in state.history:
+                        queue.put_nowait(item)
                 return queue
 
-        run = store_service.get_agent_run(run_id)
+        run = await asyncio.to_thread(store_service.get_agent_run, run_id)
         if run is None:
             raise RuntimeError("目标运行不存在。")
-        queue = asyncio.Queue()
         if replay_history:
-            for row in await durable_io(store_service.list_agent_run_events, run_id, limit=100_000, require_replay=True):
+            for row in await asyncio.to_thread(store_service.list_agent_run_events, run_id,
+                                               limit=COMPAT_EVENT_HISTORY_LIMIT, require_replay=True):
                 await queue.put(
                     self._event_from_row(run_id, str(run["session_id"]), row)
                 )
@@ -454,6 +480,17 @@ class AgentRunService:
             for row in store_service.list_agent_run_events(run_id, after_seq=after_seq, limit=100_000, require_replay=True)
         ]
 
+    async def replay_events(self, run_id: str, session_id: str, after_seq: int):
+        batch_size = 256
+        while True:
+            rows = await asyncio.to_thread(store_service.list_agent_run_events, run_id, after_seq=after_seq,
+                                           limit=batch_size, require_replay=True)
+            for row in rows:
+                yield self._event_from_row(run_id, session_id, row)
+            if len(rows) < batch_size:
+                return
+            after_seq = int(rows[-1]["seq"])
+
     async def publish_event(self, run_id: str, event: AgentEvent) -> None:
         await self._publish(run_id, event)
 
@@ -491,7 +528,7 @@ class AgentRunService:
                 return {"success": True, "run_id": waiting_run_id, "status": "stopped", "partial_content": "",
                         "workboard": board.model_dump(mode="json"), "elicitation": elicitation.model_dump(mode="json")}
         if active is not None:
-            admission = self._resume_admissions.get(str(active["run_id"]))
+            admission = self._resume_admissions.get(str(active["run_id"])) or self._chat_admissions.get(session.session_id)
             if admission is not None:
                 await admission.wait()
         state = self._runs.get(run_id) if run_id else None
@@ -675,7 +712,7 @@ class AgentRunService:
             finalize_replay = False
             try:
                 from app.services.context.history_store import history_store
-                history_store.recover_attempts(session, include_run_id=run_id)
+                await durable_io(history_store.recover_attempts, session, include_run_id=run_id)
                 if self._status_for_event(terminal_event) in {"failed", "cancelled", "timed_out"}:
                     self._persist_aborted_projection(session, run_id)
                 self._finalize_transcript(session)

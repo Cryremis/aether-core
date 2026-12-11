@@ -35,6 +35,7 @@ from app.services.context.runtime_types import (
 )
 from app.services.context.token_estimation import TokenEstimator
 from app.services.context.truncate import truncate_json_content, truncate_tool_result
+from app.services.durable_io import durable_io
 from app.services.session_types import AgentSession
 
 logger = logging.getLogger(__name__)
@@ -135,7 +136,7 @@ class ContextPipeline:
 
     async def prepare_for_llm_async(self, **kwargs) -> PreparedContext:
         try:
-            return self.prepare_for_llm(**kwargs, allow_compaction=False)
+            return await durable_io(self.prepare_for_llm, **kwargs, allow_compaction=False)
         except ContextOverflowError as exc:
             return await self.recover_request_budget(exc, **kwargs)
 
@@ -149,8 +150,8 @@ class ContextPipeline:
             session = kwargs["session"]
             state = self.state_store.get(session)
             state.last_compaction_attempt_at = utc_now_iso()
-            self.state_store.save(session, state)
-            return self.prepare_for_llm(**kwargs, allow_compaction=False, allow_soft_compaction=False)
+            await durable_io(self.state_store.save, session, state)
+            return await durable_io(self.prepare_for_llm, **kwargs, allow_compaction=False, allow_soft_compaction=False)
 
     async def compact_session_async(self, *, session, llm_runtime, messages, turn_index,
                                     tools=None, max_output_tokens=None, cause="agent", aggressive=False,
@@ -161,14 +162,16 @@ class ContextPipeline:
         degraded = "COMPACTION_NATIVE_UNAVAILABLE" if native_fallback else None
         context_message_adapter.normalize_session(session)
         original = copy.deepcopy(session.messages)
+        request_tail = self._request_tail(messages)
         visible_ids = {message.get("message_id") for message in messages if message.get("message_id")}
-        has_unidentified_history = any(message.get("role") != "system" and not message.get("message_id") for message in messages)
+        has_unidentified_history = any(message.get("role") != "system" and not message.get("message_id")
+                                       and message.get("kind") != "request_runtime_state" for message in messages)
         working = [message for message in original if has_unidentified_history or message.get("message_id") in visible_ids]
-        self._persist_session(session)
+        await durable_io(self._persist_session, session)
         state = self._refresh_state_thresholds(self.state_store.get(session), str(llm_runtime.model),
                                                max_output_tokens, runtime=llm_runtime)
         prefix = self._system_prefix(messages)
-        before = self._estimate_request(prefix + working, tools, state, runtime=llm_runtime)
+        before = self._estimate_request(prefix + working + request_tail, tools, state, runtime=llm_runtime)
         self._validate_or_raise(context_message_adapter.to_api_messages(prefix + working), state, before)
         if cause == "user_command" and before <= state.compact_target_tokens:
             latest_audit = session.compaction_audit[-1] if session.compaction_audit else {}
@@ -186,13 +189,16 @@ class ContextPipeline:
             if state.reactive_retry_count >= self.config.reactive_max_retries:
                 raise ContextOverflowError("上下文溢出恢复次数已达上限", state=state, token_estimate=before, reason="retry_limit")
             state.reactive_retry_count += 1
-            self.state_store.save(session, state)
+            await durable_io(self.state_store.save, session, state)
         used_native = settings.context_compaction_model_enabled and bool(
             (getattr(llm_runtime, "sampling", None) or {}).get("native_compaction"))
         # 客户端检查点不把旧预算快照当作任务事实；原生 compact 的完整窗口交给服务处理。
         source_window = working if used_native else [m for m in working if m.get("kind") != "context_budget"]
         keep_recent = self.config.keep_recent_turns_reactive if aggressive else self.config.keep_recent_turns
-        candidate, affected = self._prune_history(source_window, keep_recent=keep_recent, runtime=llm_runtime, tools=tools)
+        if request_tail:
+            candidate, affected = source_window, 0
+        else:
+            candidate, affected = self._prune_history(source_window, keep_recent=keep_recent, runtime=llm_runtime, tools=tools)
         affected += len(working) - len(source_window)
         used_summary = False
         audit_summary = None
@@ -201,7 +207,7 @@ class ContextPipeline:
         pinned = self._pinned_messages(working)
         if not used_native:
             pinned = [*self._inherited_rules(working, pinned), *pinned]
-        pinned_estimate = self._estimate_request(prefix + pinned, tools, state, runtime=llm_runtime)
+        pinned_estimate = self._estimate_request(prefix + pinned + request_tail, tools, state, runtime=llm_runtime)
         if pinned_estimate > state.effective_window or not state.effective_window:
             logger.info("Context compaction blocked: cause=%s reason=pinned_over_budget input=%d budget=%d",
                         cause, pinned_estimate, state.effective_window)
@@ -212,10 +218,10 @@ class ContextPipeline:
         target = min(ceiling, max(pinned_estimate, state.compact_target_tokens))
 
         def estimate(items):
-            return self._estimate_request(prefix + items, tools, state, runtime=llm_runtime)
+            return self._estimate_request(prefix + items + request_tail, tools, state, runtime=llm_runtime)
 
-        def archive_fallback(code=None):
-            return self._compact_to_fit(session=session, llm_runtime=llm_runtime, messages=messages,
+        async def archive_fallback(code=None):
+            return await durable_io(self._compact_to_fit, session=session, llm_runtime=llm_runtime, messages=messages,
                 turn_index=turn_index, tools=tools, max_output_tokens=max_output_tokens, cause=cause, state=state,
                 degraded=code, started=started)
 
@@ -268,7 +274,7 @@ class ContextPipeline:
             tail = [message for message in tail if message not in pinned]
             cut_turn = min((int(m.get("turn_index", 0)) for m in tail), default=turn_index)
             if not older:
-                return archive_fallback()
+                return await archive_fallback()
             # 摘要不能切开同一工具调用组。
             older_api = context_message_adapter.to_api_messages(older)
             if not context_integrity_validator.validate(older_api).ok:
@@ -317,14 +323,15 @@ class ContextPipeline:
             candidate[-1]["compression_meta"] = {"source_message_ids": [m.get("message_id") for m in working if m not in rules]}
             if latest is not None:
                 candidate.append(latest)
-            after = self._estimate_request(prefix + candidate, tools, state, runtime=llm_runtime)
+            after = estimate(candidate)
         if after >= before or after > target:
-            return archive_fallback(degraded)
+            return await archive_fallback(degraded)
         self._validate_or_raise(context_message_adapter.to_api_messages(prefix + candidate), state, after, allow_pending=True)
         plan = CompactionPlan(CompactionStrategyName.TranscriptSummary, before, after, before - after,
                               affected, cause, reversible=True, requires_llm_summary=used_summary)
-        prepared = self._commit_checkpoint(session, candidate, state=state, system_prefix=prefix, tools=tools,
-            plan=plan, llm_runtime=llm_runtime, ceiling=target, strategy=strategy, summary=audit_summary)
+        prepared = await durable_io(self._commit_checkpoint, session, candidate, state=state, system_prefix=prefix, tools=tools,
+            plan=plan, llm_runtime=llm_runtime, ceiling=target, strategy=strategy, summary=audit_summary,
+            request_tail=request_tail)
         self._report_compaction(prepared, strategy, started, degraded, working, candidate)
         if cause == "provider_overflow":
             prepared.events.append(ContextEvent(ContextEventType.Recovered, {"tokens_saved": before - after}))
@@ -452,14 +459,16 @@ class ContextPipeline:
                                                max_output_tokens, runtime=llm_runtime)
         original = session.messages
         visible_ids = {item.get("message_id") for item in messages if item.get("message_id")}
-        unidentified = any(item.get("role") != "system" and not item.get("message_id") for item in messages)
+        request_tail = self._request_tail(messages)
+        unidentified = any(item.get("role") != "system" and not item.get("message_id")
+                           and item.get("kind") != "request_runtime_state" for item in messages)
         working = original if unidentified else [item for item in original if item.get("message_id") in visible_ids]
         prefix = self._system_prefix(messages)
         pinned = self._pinned_messages(working)
         inherited_rules = self._inherited_rules(working, pinned)
 
         def estimate(items):
-            return self._estimate_request(prefix + items, tools, state, runtime=llm_runtime)
+            return self._estimate_request(prefix + items + request_tail, tools, state, runtime=llm_runtime)
 
         before, minimum = estimate(working), estimate(inherited_rules + pinned)
         if not state.effective_window or minimum > state.effective_window:
@@ -474,7 +483,7 @@ class ContextPipeline:
         pinned_ids = {id(item) for item in pinned}
         best = None
         native = getattr(llm_runtime, "api_format", "openai-compatible") != "openai-compatible"
-        shortened, _ = self._prune_history(working, keep_recent=1, runtime=llm_runtime, tools=tools)
+        shortened = working if request_tail else self._prune_history(working, keep_recent=1, runtime=llm_runtime, tools=tools)[0]
         replacements = {id(item): updated for item, updated in zip(working, shortened)}
         for keep in ((0,) if native else (self.config.keep_recent_turns, 1, 0)):
             threshold = recent_turns[-min(keep, len(recent_turns))] if keep and recent_turns else float("inf")
@@ -532,6 +541,7 @@ class ContextPipeline:
                               affected, cause, reversible=True)
         prepared = self._commit_checkpoint(session, candidate, state=state, system_prefix=prefix, tools=tools,
             plan=plan, llm_runtime=llm_runtime, working_messages=projected, ceiling=max(after, target),
+            request_tail=request_tail,
             strategy="archive_checkpoint", summary=(checkpoint or {}).get("content")
             or "为适应输入预算收缩了近期窗口，移出的原文仍保留在会话归档。")
         self._report_compaction(prepared, "archive_checkpoint", started or perf_counter(), degraded, working, projected)
@@ -540,7 +550,7 @@ class ContextPipeline:
         return prepared
 
     def _commit_checkpoint(self, session, candidate, *, state, system_prefix, tools, plan,
-                           llm_runtime, ceiling, strategy, summary, working_messages=None):
+                           llm_runtime, ceiling, strategy, summary, working_messages=None, request_tail=()):
         original, epoch, revision = session.messages, session.context_epoch, session.ledger_revision
         previous_state, audit_length = dict(session.context_state), len(session.compaction_audit)
         session.messages = candidate
@@ -554,7 +564,7 @@ class ContextPipeline:
         try:
             prepared = self._build_prepared_context(session=session, state=state, system_prefix=system_prefix,
                 tools=tools, plan=plan, cause=plan.reason, llm_runtime=llm_runtime,
-                working_messages=working_messages, ceiling=ceiling, persist_state=False)
+                working_messages=working_messages, ceiling=ceiling, persist_state=False, request_tail=request_tail)
             self._record_compaction(session, original, before=plan.estimated_tokens_before,
                 after=plan.estimated_tokens_after, cause=plan.reason, strategy=strategy, summary=summary)
             record = session.compaction_audit[-1]
@@ -739,6 +749,8 @@ class ContextPipeline:
 
     def reset_reactive_retry(self, session: AgentSession) -> None:
         state = self.state_store.get(session)
+        if not state.reactive_retry_count:
+            return
         state.reactive_retry_count = 0
         self.state_store.save(session, state)
 
@@ -1036,7 +1048,8 @@ class ContextPipeline:
             persisted = notice
         original_messages = messages
         before_notice = state.last_known_token_estimate
-        messages = [*messages, notice]
+        messages = ([*messages[:-1], notice, messages[-1]]
+                    if messages and messages[-1].get("kind") == "request_runtime_state" else [*messages, notice])
         measure(messages)  # 提醒本身也必须进入最终请求预算，不能挤占未计数空间。
         if before_notice < state.blocking_limit <= state.last_known_token_estimate:
             # 辅助提醒不能使本可执行的请求被阻断；先缩短，仍放不下则省略。
@@ -1063,6 +1076,10 @@ class ContextPipeline:
                 break
             prefix.append(message)
         return prefix
+
+    @staticmethod
+    def _request_tail(messages):
+        return [item for item in messages if item.get("kind") == "request_runtime_state"]
 
     def _estimate_request(
         self,
@@ -1094,8 +1111,9 @@ class ContextPipeline:
         working_messages: list[dict[str, Any]] | None = None,
         ceiling: int | None = None,
         persist_state: bool = True,
+        request_tail=(),
     ) -> PreparedContext:
-        runtime_messages = [*system_prefix, *(session.messages if working_messages is None else working_messages)]
+        runtime_messages = [*system_prefix, *(session.messages if working_messages is None else working_messages), *request_tail]
         base_messages = runtime_messages
         runtime_messages, warning, notice = self._with_budget_notice(
             session, runtime_messages, state, llm_runtime, tools)

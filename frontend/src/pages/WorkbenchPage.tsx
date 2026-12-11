@@ -51,6 +51,8 @@ import { Composer } from "../components/workbench/Composer";
 import { ContextStatusPill } from "../components/workbench/ContextStatusPill";
 import { LlmConfigDialog } from "../components/workbench/LlmConfigDialog";
 import { PersonalSettingsDialog } from "../components/workbench/PersonalSettingsDialog";
+import { InferenceDrawer } from "../components/workbench/InferenceDiagnostics";
+import { useInferenceDiagnostics } from "./workbench/useInferenceDiagnostics";
 import { SessionInspectionDialog } from "../components/workbench/SessionInspectionDialog";
 import { CrossChatDeliveriesDialog } from "../components/workbench/CrossChatDeliveriesDialog";
 import { WorkbenchIcons as Icons } from "../components/workbench/WorkbenchIcons";
@@ -152,6 +154,7 @@ function fromTranscriptMessages(items: TranscriptChatMessage[]): TranscriptMessa
             : [{ id: `history-content-${index}`, kind: "content", content: "", status: "done" }],
           elapsedMs: item.elapsedMs ?? null,
           streaming: false,
+          runId: item.runId,
           responseStartedAt: item.responseStartedAt ? Date.parse(item.responseStartedAt) : undefined,
           timestamp: item.timestamp,
         }
@@ -296,7 +299,7 @@ export function WorkbenchPage({
   onSessionSelect,
   onAssistantPreview,
 }: WorkbenchPageProps) {
-  const { t, theme, setTheme, themeLocked, notifyOnComplete } = useAppPreferences();
+  const { t, language, theme, setTheme, themeLocked, notifyOnComplete, inferenceTelemetry } = useAppPreferences();
   const [transcriptStore] = useState(() => new TranscriptStore());
   const transcriptMessages = useSyncExternalStore(transcriptStore.subscribe, transcriptStore.snapshot);
   const setTranscriptMessages = transcriptStore.set;
@@ -439,6 +442,8 @@ export function WorkbenchPage({
   const mainSessionId = sessionId || localSessionId || "";
   const isSubagentView = Boolean(activeSubagentSessionId);
   const activeSessionId = activeSubagentSessionId || mainSessionId;
+  const [inferenceSessionId, setInferenceSessionId] = useState("");
+  const inference = useInferenceDiagnostics(activeSessionId, inferenceTelemetry, inferenceSessionId === activeSessionId);
   const activeSessionIdRef = useRef(activeSessionId);
   activeSessionIdRef.current = activeSessionId;
   const displayedBusy = isSubagentView ? childBusy : busy;
@@ -1211,6 +1216,7 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
       blocks: (activeRun.assistant.blocks ?? []) as AssistantBlock[],
       elapsedMs: activeRun.assistant.elapsedMs ?? null,
       streaming: activeRun.assistant.streaming,
+      runId: activeRun.run_id,
       responseStartedAt: activeRun.assistant.streaming ? normalizedResponseStartedAt : undefined,
     }));
   };
@@ -1267,6 +1273,10 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
         eventCursorsRef.current.set(key, event.seq);
       }
       const eventType = String(event.type ?? "");
+      if (eventType === "inference_telemetry" || eventType === "tool_finished" || eventType === "completed") {
+        inference.refresh();
+      }
+      if (eventType === "inference_telemetry") return;
       if (eventType !== "content_delta" && eventType !== "reasoning_delta" && eventType !== "tool_output_delta") {
         transcriptStore.flush();
       }
@@ -1287,6 +1297,9 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
         if (runId) {
           activeLiveRunRef.current = { runId, assistantId };
           lastRunIdRef.current = runId;
+          upsertAssistantMessage(assistantId, (item) => item ? { ...item, runId } : {
+            id: assistantId, role: "assistant", runId, streaming: true, elapsedMs: null, blocks: [],
+          });
         }
         notifyHost("aethercore:run-status", {
           session_id: effectiveSessionId,
@@ -2539,6 +2552,11 @@ const handleEditUserMessage = async (messageId: string, editedContent: string) =
         onClose={() => setShowPersonalSettingsDialog(false)}
         onLogout={onLogout}
       />
+      {inferenceTelemetry && activeSessionId && inferenceSessionId === activeSessionId && <InferenceDrawer
+        data={inference.data} pending={inference.pending} error={inference.error}
+        onClose={() => setInferenceSessionId("")} onRetry={inference.refresh}
+        onLoadOlder={() => void inference.loadOlder()} onModeChange={(enabled) => void inference.changeMode(enabled)}
+      />}
 
       <section
         className={`main-content ${isDragging ? "is-drag-over" : ""}`}
@@ -2629,6 +2647,10 @@ const handleEditUserMessage = async (messageId: string, editedContent: string) =
             </span>
           </div>
           <div className="nav-right">
+            {inferenceTelemetry && activeSessionId && <button type="button" className="inference-trigger"
+              onClick={() => setInferenceSessionId(activeSessionId)}>
+              <Icons.Activity />{language === "en-US" ? "Diagnostics" : "推理诊断"}
+            </button>}
             {!themeLocked ? (
               <button
                 className="theme-toggle-pill"
@@ -2664,6 +2686,8 @@ const handleEditUserMessage = async (messageId: string, editedContent: string) =
             onLoadOlder={() => void loadOlderTranscript()}
             loading={loading}
             messages={messages}
+            inferenceAttempts={inference.attemptsByRun}
+            onOpenInference={() => setInferenceSessionId(activeSessionId)}
             subagents={subagents}
             actionsDisabled={displayedBusy || loading}
             onOpenSubagent={(childSessionId) => openSubagentSession(childSessionId)}
