@@ -28,6 +28,8 @@ class HostRegistry:
                 metadata["is_group"] = True
             else:
                 metadata["chat_type"] = "private"
+        if request.context.page.get("channel") == "welink" and request.context.page.get("im_group_id"):
+            metadata["is_group"] = True
         if request.tool_refresh_revision is not None and (
             not request.session_id or not request.conversation_id or "tools" not in request.model_fields_set
         ):

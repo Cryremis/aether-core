@@ -511,6 +511,36 @@ async def cancel_host_run(
     return ApiResponse(message="运行取消请求已提交", data=result)
 
 
+@router.get("/sessions/{session_id}/switch-targets")
+def switch_targets(session_id: str, cursor: int = Query(0, ge=0), target: str | None = None,
+                   platform: dict = Depends(require_platform_secret)) -> ApiResponse:
+    from app.services import personal_memory
+
+    anchor = store_service.get_conversation_by_session(session_id)
+    if (not anchor or anchor["platform_id"] != platform["platform_id"] or not anchor["external_user_id"]
+            or anchor["deleted_at"] or personal_memory.private(session_id)):
+        raise HTTPException(404, "会话不可用")
+    # 由已绑定的会话解析平台内部用户 ID，不能根据工号或显示名合并账号。
+    params = [anchor["platform_id"], anchor["external_user_id"], anchor["external_org_id"]]
+    sql = """SELECT c.session_id,c.conversation_id,c.title,c.updated_at FROM conversations c
+        WHERE platform_id=? AND external_user_id=? AND external_org_id IS ? AND owner_user_id IS NULL
+        AND deleted_at IS NULL AND archived_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM private_sessions p WHERE p.session_id=c.session_id)
+        AND json_valid(metadata_json)
+        AND (visibility='normal' OR (lower(host_name) LIKE '%welink%' AND json_extract(metadata_json,'$.chat_type')='private'))
+        AND coalesce(json_extract(metadata_json,'$.chat_type'),'') NOT IN ('group','channel')
+        AND coalesce(json_extract(metadata_json,'$.conversation_mode'),'') != 'group_member'"""
+    for field in ("temporary", "subagent", "group_id", "is_group", "im_group_id", "groupId"):
+        sql += f" AND coalesce(json_extract(metadata_json,'$.{field}'),0) IN (0,'')"
+    if target:
+        sql += " AND c.session_id=?"
+        params.append(target)
+    with store_service._connect() as db:
+        rows = db.execute(sql + " ORDER BY updated_at DESC,conversation_id DESC LIMIT 11 OFFSET ?",
+                          (*params, cursor)).fetchall()
+    return ApiResponse(message="会话列表", data={"items": [dict(r) for r in rows[:10]], "more": len(rows) > 10})
+
+
 @router.get("/sessions/{session_id}/context/status")
 def host_context_status(session_id: str, platform: dict = Depends(require_platform_secret)) -> ApiResponse:
     return ApiResponse(data=inspect_context(_host_session(session_id, platform)))

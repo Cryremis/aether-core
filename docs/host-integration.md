@@ -60,6 +60,7 @@ The implementation schema lives in [backend/app/schemas/host.py](../backend/app/
 
 Hosts that need progressive disclosure can update a session's tool catalog after the initial bind:
 
+- `GET /api/v1/host/sessions/{session_id}/switch-targets` lists 10 recent conversations per page for the bound platform user and organization. Pass a zero-based offset in `cursor`, or a session ID in `target` to recheck a selection. The response contains `items` and `more`. Use only in private channels. Bind the selected conversation again before sending a message.
 - `GET /api/v1/host/sessions/{session_id}/tools` returns the current automatic revision, fingerprint, tool names, and owning source IDs. Add `include_descriptors=true` only for diagnostics that need complete descriptors.
 - `PUT /api/v1/host/sessions/{session_id}/tools` atomically replaces all tools owned by one `source_id`. Set `replace_all=true` only when intentionally replacing the complete host catalog.
 - `PATCH /api/v1/host/sessions/{session_id}/tools` atomically applies source-owned upserts and removals.

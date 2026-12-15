@@ -512,6 +512,17 @@ def test_session_inspection_and_refresh_stay_in_current_conversation(tmp_path):
     current = created.json()["data"]
     session_id = current["session_id"]
     tools_url = f"/api/v1/host/sessions/{session_id}/effective-tools"
+    targets = f"/api/v1/host/sessions/{session_id}/switch-targets"
+    assert client.get(targets, headers=foreign_headers).status_code == 404
+    for key, extra in [("web", {}), ("org", {"external_org_id": "another"}),
+                       ("hidden", {"visibility": "hidden"}), ("other", {"context": {"user": {"id": "other"}}})]:
+        res = client.post("/api/v1/host/bind", json={**bind, "conversation_key": key, **extra}, headers=headers)
+        assert res.status_code == 200
+        if key == "web":
+            web = res.json()["data"]["session_id"]
+    page = client.get(targets, headers=headers).json()["data"]
+    assert {item["session_id"] for item in page["items"]} == {session_id, web}
+    assert client.get(targets, params={"target": web}, headers=headers).json()["data"]["items"][0]["session_id"] == web
     context_url = f"/api/v1/host/sessions/{session_id}/context/status"
     assert client.get(tools_url, headers=foreign_headers).status_code == 404
     assert client.get(context_url, headers=foreign_headers).status_code == 404
