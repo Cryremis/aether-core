@@ -266,7 +266,7 @@ def test_async_compaction_works_without_summary_and_preserves_rules(monkeypatch)
     original = copy.deepcopy(session.messages)
 
     async def fail(*args):
-        pytest.fail("本地检查点足够时不调用摘要")
+        raise RuntimeError("模拟摘要不可用")
 
     monkeypatch.setattr(compaction_summarizer, "summarize", fail)
     prepared = asyncio.run(pipeline.compact_session_async(session=session, llm_runtime=make_runtime_config(),
@@ -327,7 +327,7 @@ def test_native_checkpoint_keeps_system_rule_once_and_rejects_concurrent_change(
     prepared = asyncio.run(pipeline.compact_session_async(session=session, llm_runtime=config,
         messages=[{"role": "system", "content": "root"}, *session.messages], turn_index=13, max_output_tokens=1000))
     assert [m["content"] for m in prepared.messages if m["role"] == "system"] == ["root", "active rule"]
-    assert not prepared.plan.requires_llm_summary
+    assert prepared.plan.requires_llm_summary
     assert session.context_epoch == 1
 
     session.messages.extend([{"role": "user", "content": "y" * 2000, "turn_index": i} for i in range(14, 24)])

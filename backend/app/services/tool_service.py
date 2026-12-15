@@ -1099,7 +1099,8 @@ class ToolService:
         _host_snapshot: HostToolCatalogSnapshot | None = None,
     ) -> list[dict[str, Any]]:
         """返回会话可用的工具 schema 列表。"""
-        tools = [self._with_timeout_parameter(schema) for schema in self._registry.get_schemas()]
+        tools = [self._with_timeout_parameter(schema) for schema in self._registry.get_schemas()
+                 if settings.context_agent_budget_enabled or schema["function"]["name"] != "get_context_remaining"]
         runtime_config = self._resolve_runtime_config(session)
 
         # 动态添加网络工具
@@ -1361,6 +1362,8 @@ class ToolService:
         from app.services.eval_fixtures import active_eval_fixtures
         from app.services.tool_result_service import ToolExecutionError
         fixtures = active_eval_fixtures.get()
+        if not settings.context_agent_budget_enabled and tool_name in {"context_compact", "get_context_remaining"}:
+            return ToolExecutionResult.failure("tool.forbidden", "上下文由运行时管理", code="TOOL_NOT_ALLOWED", message=tool_name)
         if tool_name in CROSS_CHAT_TOOLS and not cross_chat_available(session):
             if fixtures is not None:
                 return fixtures.invoke(tool_name, arguments, validation_error="工具不在当前授权范围")

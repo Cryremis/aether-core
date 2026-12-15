@@ -10,7 +10,6 @@ import pytest
 
 from app.core.config import settings
 from app.runtime.engine import agent_engine
-from app.services.context.context_pipeline import context_pipeline
 from app.services.session_service import session_service
 from app.services.session_types import AgentSession
 from app.services.store import store_service
@@ -763,9 +762,9 @@ def test_user_compact_preserves_current_message_without_starting_a_chat(monkeypa
     assert any(message.get("content") == latest_user for message in session.messages)
     assert all(str(message.get("content")).strip().lower() != "/compact" for message in session.messages)
     assert session.active_run is None
-    assert any(item["type"] == "context_compacted" for item in events) == (history_turns == 10)
+    assert any(item["type"] == "context_compacted" for item in events)
     reply = next(item["payload"]["delta"] for item in events if item["type"] == "content_delta")
-    assert ("上下文已压缩" if history_turns == 10 else "没有可进一步安全压缩") in reply
+    assert "上下文已压缩" in reply
 
 
 @pytest.mark.usefixtures("checkpoint_model")

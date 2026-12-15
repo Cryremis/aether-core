@@ -457,6 +457,8 @@ class AgentEngine:
         session.messages = repaired
 
     def _tools_for_context_budget(self, session: AgentSession, tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not settings.context_agent_budget_enabled:
+            return [tool for tool in tools if tool["function"]["name"] not in {"context_compact", "get_context_remaining"}]
         if session.allowed_tools is not None and "context_compact" not in session.allowed_tools:
             return tools
         if any(tool.get("function", {}).get("name") == "context_compact" for tool in tools):
@@ -527,7 +529,10 @@ class AgentEngine:
                      f"- 估算输入从 **{plan.estimated_tokens_before:,}** 降到 **{plan.estimated_tokens_after:,}** tokens。\n"
                      f"- 处理了 **{plan.messages_affected}** 条历史记录。")
             if detail.get("degraded"):
-                reply += "\n- 模型摘要未完成，已用本地压缩保留任务交接和原文归档。"
+                if plan.requires_llm_summary:
+                    reply += "\n- 原生压缩不可用，已生成文本交接并保留原文归档。"
+                else:
+                    reply += "\n- 未生成完整语义摘要，已保留原文归档。需要精确细节时请回查原文。"
                 error_code = detail.get("error_code")
         finally:
             await self._cancel_wait_tasks(operation, next_stage)
@@ -693,6 +698,8 @@ class AgentEngine:
                 session, tool_display_service.annotate_schemas(catalog_snapshot.schemas),
             )
             await session_service.persist_async(session)
+        if cache_friendly and not settings.context_agent_budget_enabled:
+            session.cache_friendly_tools = self._tools_for_context_budget(session, session.cache_friendly_tools or [])
         frozen_tools = session.cache_friendly_tools if cache_friendly else None
         frozen_names = {tool["function"]["name"] for tool in frozen_tools} if frozen_tools is not None else set()
         turn_count = 0
@@ -899,12 +906,17 @@ class AgentEngine:
                 turn_index=request_turn_index, tools=tools_for_estimation, max_output_tokens=llm_client.output_limit(llm_runtime))
             try:
                 prepared = await self._await_operation(session, run_id, context_pipeline.prepare_for_llm_async(**context_request))
+                # 压缩后消息 ID 已变化，后续编译失败或供应商拒绝必须使用新窗口。
+                if prepared.compacted:
+                    context_request["messages"] = [*system_messages, *session.messages, *request_tail]
                 selected_tools = tools_for_estimation if cache_friendly or prepared.ephemeral_warning or llm_runtime.api_format != "openai-compatible" else tools
                 try:
                     prepared_payload = llm_client._payload(llm_runtime, prepared.messages, selected_tools, stream=True, reasoning_effort=reasoning_effort)
                 except ContextOverflowError as exc:
                     prepared = await self._await_operation(session, run_id, context_pipeline.recover_request_budget(
                         exc, **{**context_request, "tools": selected_tools}))
+                    if prepared.compacted:
+                        context_request["messages"] = [*system_messages, *session.messages, *request_tail]
                     prepared_payload = llm_client._payload(llm_runtime, prepared.messages, selected_tools, stream=True, reasoning_effort=reasoning_effort)
             except ContextOverflowError as exc:
                 for event in self._blocked_context_events(session, exc, turn_count, started_at):
@@ -913,6 +925,10 @@ class AgentEngine:
 
             for context_event in prepared.events:
                 yield self._emit_context_event(session, context_event.type, context_event.payload)
+            if await durable_io(cross_chat_service.has_steering, session, run_id):
+                # 摘要等待期间收到的插话先入账，重新编译，不消耗模型轮次。
+                turn_count -= 1
+                continue
             messages = prepared.messages
             tools = selected_tools
 
@@ -1419,7 +1435,7 @@ class AgentEngine:
                         validation_error = str(exc)
                         tool_input = {}
                     tool_input, display_note = tool_display_service.split_arguments(
-                        tool_name, tool_input, [*visible_catalog.schemas, tool_service.get_context_compact_schema()],
+                        tool_name, tool_input, self._tools_for_context_budget(session, visible_catalog.schemas),
                     )
                     tool_display = tool_display_service.resolve(tool_name, tool_input, note=display_note)
                     tool_block_id = tool_call["id"]

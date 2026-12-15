@@ -57,6 +57,7 @@ class ContextSessionState:
     percent_used: float = 0.0
     last_api_usage: dict[str, int] = field(default_factory=dict)
     last_usage_semantics: str = "auto"
+    recent_input_growth: list[int] = field(default_factory=list)
     compaction_count: int = 0
     consecutive_compaction_failures: int = 0
     last_compaction_at: str | None = None
@@ -94,6 +95,7 @@ class ContextSessionState:
             "percent_used": self.percent_used,
             "last_api_usage": dict(self.last_api_usage),
             "last_usage_semantics": self.last_usage_semantics,
+            "recent_input_growth": list(self.recent_input_growth),
             "compaction_count": self.compaction_count,
             "consecutive_compaction_failures": self.consecutive_compaction_failures,
             "last_compaction_at": self.last_compaction_at,

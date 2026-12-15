@@ -40,6 +40,8 @@ class Settings(BaseSettings):
     # models.dev 模型能力目录拉取（内网无法访问外网时置 false，走本地缓存/内置配置）
     models_fetch_enabled: bool = True
     llm_model_discovery_enabled: bool = True
+    context_agent_budget_enabled: bool = False
+    context_compaction_timeout_seconds: float = Field(default=120.0, gt=0)
     context_compaction_model_enabled: bool = True
 
     http_client_ssl_verify: bool = True

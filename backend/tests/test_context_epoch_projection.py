@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import copy
-import json
 
 from app.services.context.epoch import HANDOFF_MAX_BYTES, rebase_context
 from app.services.context.history_store import history_store
@@ -23,7 +22,8 @@ def test_repeated_epochs_flatten_handoffs_without_nesting_or_reference_growth():
             expected_content = handoff["content"]
         assert handoff["content"] == expected_content
         assert handoff["compression_meta"]["source_message_ids"] == ["goal", "result"]
-        assert len(handoff["compression_meta"]["epoch_records"]) == 2
+        assert len(handoff["compression_meta"]["epoch_records"]) == 1
+        assert session.messages[-1] == original[0]
         assert handoff["compression_meta"]["omitted_records"] == 0
 
 
@@ -41,7 +41,7 @@ def test_projection_is_bounded_and_originals_remain_readable_after_persistence(t
     handoff = session.messages[0]
     meta = handoff["compression_meta"]
     assert len(handoff["content"].encode("utf-8")) <= HANDOFF_MAX_BYTES
-    assert "original goal" in handoff["content"]
+    assert session.messages[-1] == original[0]
     assert "start-23" in handoff["content"] and "end-23" in handoff["content"]
     assert meta["omitted_records"] > 0
     assert len(meta["source_message_ids"]) == len(original)
@@ -67,5 +67,6 @@ def test_new_evidence_extends_flat_projection_and_preserves_current_user():
     rebase_context(session, current_user_id="current", reason="switch")
     handoff = session.messages[0]
     assert handoff["compression_meta"]["source_message_ids"] == ["goal", "progress"]
-    assert [record["source_message_id"] for record in handoff["compression_meta"]["epoch_records"]] == ["goal", "progress"]
+    assert [record["source_message_id"] for record in handoff["compression_meta"]["epoch_records"]] == ["progress"]
+    assert session.messages[-2]["content"] == "original task"
     assert session.messages[-1] == current

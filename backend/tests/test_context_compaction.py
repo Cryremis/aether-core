@@ -103,6 +103,11 @@ def test_context_budget_uses_one_soft_threshold_and_real_output_reservation():
     assert budget.get_compact_target("test-model", max_output_tokens=1_000) == 4_000
 
 
+@pytest.fixture(autouse=True)
+def enable_experimental_budget(monkeypatch):
+    monkeypatch.setattr(settings, "context_agent_budget_enabled", True)
+
+
 def test_warning_stays_agent_only_when_soft_compaction_is_disabled():
     pipeline = make_pipeline()
     session = AgentSession("sess_context_warning")
@@ -145,7 +150,11 @@ def test_hard_limit_forces_progressive_compaction_and_preserves_critical_context
     assert prepared.compacted is True
     assert prepared.plan is not None
     assert prepared.plan.estimated_tokens_after < prepared.state.blocking_limit
-    assert any(message.get("is_compact_summary") for message in session.messages)
+    assert prepared.plan.strategy == CompactionStrategyName.ToolResultTruncate
+    assert not prepared.plan.requires_llm_summary
+    assert [m["content"] for m in session.messages if m.get("role") == "user"] == [
+        m["content"] for m in raw_messages if m.get("role") == "user"
+    ]
     assert any(
         message.get("role") == "user" and message.get("content") == "current instruction"
         for message in session.messages

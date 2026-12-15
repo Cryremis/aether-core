@@ -79,6 +79,6 @@ def test_cache_mode_freezes_the_actual_outbound_catalog_and_keeps_state_at_tail(
     assert "old page" in first["messages"][-1]["content"]
     assert "new page" in second["messages"][-1]["content"]
     assert first["tools"] == second["tools"]
-    assert {tool["function"]["name"] for tool in first["tools"]} == {"first_tool", "context_compact"}
+    assert {tool["function"]["name"] for tool in first["tools"]} == {"first_tool"}
     assert all(item.get("kind") != "request_runtime_state" for item in session.messages)
     assert history_store.inference_attempts(session.session_id)["items"][0]["telemetry"]["divergence_reason"] == "runtime_snapshot_changed"

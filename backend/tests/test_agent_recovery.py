@@ -6,7 +6,6 @@ import copy
 import json
 from dataclasses import replace
 
-import httpx
 import pytest
 
 from app.core.model_errors import ModelStreamError, public_run_error
@@ -228,7 +227,9 @@ def test_manual_compact_large_session_without_model_and_can_continue(monkeypatch
     assert len(deltas) > 1
     assert "".join(deltas).startswith("上下文已压缩。")
     assert event["tokens_before"] > 300_000
-    assert event["tokens_after"] < 30_000
+    assert event["tokens_after"] < event["tokens_before"]
+    assert event["degraded"] and event["error_code"] == "COMPACTION_SUMMARY_DISABLED"
+    assert any(m.get("message_id") == oldest for m in session.messages)
     assert not any(event["type"] == "context_compacted" for event in repeated)
     assert not FakeAsyncClient.post_payloads
     assert continued[-1]["payload"]["subtype"] == "success"

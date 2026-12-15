@@ -9,7 +9,6 @@ from dataclasses import replace
 import pytest
 
 from app.services.context.message_adapter import context_message_adapter
-from app.services.context.runtime_types import ContextOverflowError
 from app.services.session_types import AgentSession
 from app.services.tool_service import tool_service
 from app.services.transcript_service import transcript_service
@@ -17,6 +16,11 @@ from test_agent_engine import build_session, collect_stream, initialize_store
 from test_context_compaction import FakeLlmRuntime, make_pipeline
 from test_context_reliability_audit import chat_frame, setup_client, wire
 from test_llm_client import FakeAsyncClient, make_runtime_config
+
+
+@pytest.fixture(autouse=True)
+def enable_experimental_budget(monkeypatch):
+    monkeypatch.setattr("app.core.config.settings.context_agent_budget_enabled", True)
 
 
 def report_from_text(text):

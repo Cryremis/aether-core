@@ -15,9 +15,13 @@ import httpx
 from typing import Any
 
 from app.core.config import settings
+from app.services.context.checkpoint import (
+    history_for_summary, real_user, restore_latest_exchange, retention, visible_history,
+)
 from app.services.context.contracts import SessionPersister
 from app.services.context.context_budget import ContextBudget, ContextBudgetConfig, calibrated_tokens, input_budget
 from app.services.context.context_state_store import ContextStateStore, context_state_store
+from app.services.context.history_store import message_digest, source_metadata
 from app.services.context.integrity import context_integrity_validator
 from app.services.context.message_groups import api_groups, latest_user_message
 from app.services.context.message_adapter import context_message_adapter
@@ -34,7 +38,6 @@ from app.services.context.runtime_types import (
     utc_now_iso,
 )
 from app.services.context.token_estimation import TokenEstimator
-from app.services.context.truncate import truncate_json_content, truncate_tool_result
 from app.services.durable_io import durable_io
 from app.services.session_types import AgentSession
 
@@ -45,11 +48,6 @@ class ContextPipelineConfig:
     compaction_cooldown_seconds: int = 60
     keep_recent_turns: int = 4
     keep_recent_turns_reactive: int = 2
-    tool_result_token_threshold: int = 2_500
-    tool_result_max_chars: int = 1_500
-    summary_max_lines: int = 24
-    summary_line_max_chars: int = 320
-    minimum_messages_for_summary: int = 6
     reactive_max_retries: int = 2
     emit_status_each_turn: bool = True
 
@@ -157,45 +155,57 @@ class ContextPipeline:
                                     tools=None, max_output_tokens=None, cause="agent", aggressive=False,
                                     native_fallback=False, progress=None) -> PreparedContext:
         from app.services.context.summarizer import compaction_summarizer
-        from app.services.context.message_groups import split_checkpoint
         started = perf_counter()
         degraded = "COMPACTION_NATIVE_UNAVAILABLE" if native_fallback else None
         context_message_adapter.normalize_session(session)
         original = copy.deepcopy(session.messages)
         request_tail = self._request_tail(messages)
-        visible_ids = {message.get("message_id") for message in messages if message.get("message_id")}
-        has_unidentified_history = any(message.get("role") != "system" and not message.get("message_id")
-                                       and message.get("kind") != "request_runtime_state" for message in messages)
-        working = [message for message in original if has_unidentified_history or message.get("message_id") in visible_ids]
+        working = visible_history(original, messages)
         await durable_io(self._persist_session, session)
         state = self._refresh_state_thresholds(self.state_store.get(session), str(llm_runtime.model),
                                                max_output_tokens, runtime=llm_runtime)
         prefix = self._system_prefix(messages)
         before = self._estimate_request(prefix + working + request_tail, tools, state, runtime=llm_runtime)
         self._validate_or_raise(context_message_adapter.to_api_messages(prefix + working), state, before)
-        if cause == "user_command" and before <= state.compact_target_tokens:
+        if cause == "user_command":
             latest_audit = session.compaction_audit[-1] if session.compaction_audit else {}
             anchor = self._compaction_anchor(working)
-            if anchor and latest_audit.get("after_message_id") == anchor.get("message_id"):
+            installed_anchor = latest_audit.get("window_anchor", latest_audit.get("after_message_id"))
+            if anchor and installed_anchor == anchor.get("message_id"):
                 raise ContextOverflowError("上下文已压缩，暂时没有新历史需要处理。",
                                            state=state, token_estimate=before, reason="no_progress")
-            latest_user = latest_user_message(working)
-            if latest_user and not any(m.get("role") in {"user", "assistant", "tool"}
-                    and not m.get("is_boundary_marker") and m.get("turn_index", 0) < latest_user.get("turn_index", 0)
-                    for m in working):
-                raise ContextOverflowError("只有当前轮次，暂时没有可压缩的历史。",
-                                           state=state, token_estimate=before, reason="no_progress")
+            if len([m for m in working if not m.get("is_boundary_marker")]) < 2:
+                raise ContextOverflowError("尚无可压缩的历史。", state=state, token_estimate=before, reason="no_progress")
         if cause == "provider_overflow" and not native_fallback:
             if state.reactive_retry_count >= self.config.reactive_max_retries:
                 raise ContextOverflowError("上下文溢出恢复次数已达上限", state=state, token_estimate=before, reason="retry_limit")
             state.reactive_retry_count += 1
             await durable_io(self.state_store.save, session, state)
+
+        def current_binding():
+            return (
+                session.ledger_revision, session.context_epoch, session.current_run_id(),
+                session.host_tools_revision, session.host_tools_fingerprint, session.provider_binding,
+                session.owner_user_id, session.platform_id, session.external_user_id, session.conversation_id,
+                session.workspace_id, session.allow_network,
+                None if session.allowed_tools is None else tuple(session.allowed_tools),
+                tuple(session.disabled_capability_ids),
+            )
+
+        fingerprint = current_binding()
+
+        def ensure_current():
+            if session.active_run and session.active_run.is_aborted():
+                raise asyncio.CancelledError()
+            if session.messages != original or fingerprint != current_binding():
+                raise ContextIntegrityError("摘要期间收到新消息或会话已变更，拒绝提交过期检查点")
+
         used_native = settings.context_compaction_model_enabled and bool(
             (getattr(llm_runtime, "sampling", None) or {}).get("native_compaction"))
         # 客户端检查点不把旧预算快照当作任务事实；原生 compact 的完整窗口交给服务处理。
         source_window = working if used_native else [m for m in working if m.get("kind") != "context_budget"]
         keep_recent = self.config.keep_recent_turns_reactive if aggressive else self.config.keep_recent_turns
-        if request_tail:
+        if used_native:
             candidate, affected = source_window, 0
         else:
             candidate, affected = self._prune_history(source_window, keep_recent=keep_recent, runtime=llm_runtime, tools=tools)
@@ -220,10 +230,29 @@ class ContextPipeline:
         def estimate(items):
             return self._estimate_request(prefix + items + request_tail, tools, state, runtime=llm_runtime)
 
+        def can_keep_window():
+            return cause == "soft_limit" and before <= state.blocking_limit
+
+        async def keep_window(code):
+            # 软阈值只是预警。语义交接失败且原请求仍装得下时保留原件。
+            ensure_current()
+            state.last_compaction_attempt_at = utc_now_iso()
+            state.consecutive_compaction_failures += 1
+            await durable_io(self.state_store.save, session, state)
+            prepared = await durable_io(self.prepare_for_llm, session=session, llm_runtime=llm_runtime,
+                messages=messages, turn_index=turn_index, tools=tools, max_output_tokens=max_output_tokens,
+                allow_compaction=False, allow_soft_compaction=False)
+            for event in prepared.events:
+                event.payload.update(degraded=True, error_code=code)
+            return prepared
+
         async def archive_fallback(code=None):
+            ensure_current()
+            if code and can_keep_window():
+                return await keep_window(code)
             return await durable_io(self._compact_to_fit, session=session, llm_runtime=llm_runtime, messages=messages,
                 turn_index=turn_index, tools=tools, max_output_tokens=max_output_tokens, cause=cause, state=state,
-                degraded=code, started=started)
+                degraded=code, started=started, guard=ensure_current)
 
         if used_native:
             from app.services.llm_client import llm_client
@@ -238,10 +267,11 @@ class ContextPipeline:
                     raise ContextOverflowError("当前任务没有可供原生压缩的历史", state=state, token_estimate=before)
                 if progress:
                     progress("summarizing")
-                async with asyncio.timeout(20):
+                async with asyncio.timeout(settings.context_compaction_timeout_seconds):
                     payload = await llm_client.compact_native(traced_runtime, context_message_adapter.to_api_messages(prefix + native_source))
             except (ValueError, RuntimeError, TimeoutError, httpx.HTTPError):
                 # 原生 compact 不可用或暂时失败时，用已归档来源走客户端检查点，不中断任务。
+                ensure_current()
                 fallback = replace(llm_runtime, sampling={**llm_runtime.sampling, "native_compaction": False})
                 return await self.compact_session_async(session=session, llm_runtime=fallback,
                     messages=messages, turn_index=turn_index, tools=tools, max_output_tokens=max_output_tokens,
@@ -250,7 +280,7 @@ class ContextPipeline:
             checkpoint = context_message_adapter.make_assistant_message(content="原生上下文检查点", provider_payload=payload, turn_index=turn_index)
             checkpoint["is_compact_summary"] = True
             checkpoint["visible_in_transcript"] = False
-            checkpoint["compression_meta"] = {"source_message_ids": [m.get("message_id") for m in native_source]}
+            checkpoint["compression_meta"] = source_metadata(native_source)
             audit_summary = "原生压缩检查点：服务未提供可读摘要；原始对话仍保留在归档中。"
             readable = []
             for item in payload.get("items", []):
@@ -263,75 +293,94 @@ class ContextPipeline:
                     readable.extend(part["text"] for part in summary_parts if isinstance(part, dict) and isinstance(part.get("text"), str))
             if readable:
                 audit_summary = "\n".join(readable)
+                checkpoint["content"] = audit_summary
             candidate, affected = [checkpoint, *[m for m in pinned if m not in recent], *recent], len(native_source)
             strategy = "native_checkpoint"
-        elif not affected or estimate(candidate) > target or getattr(llm_runtime, "api_format", "openai-compatible") != "openai-compatible":
-            tail_ratio, tail_cap = (0.20, 6000) if aggressive else (0.35, 12000)
-            older, tail = split_checkpoint(candidate, self.estimator,
-                max(1, min(tail_cap, int(before * tail_ratio), int(state.effective_window * tail_ratio))))
-            pinned = [item for item in pinned if item is not latest]
-            older = [message for message in older if message not in pinned]
-            tail = [message for message in tail if message not in pinned]
-            cut_turn = min((int(m.get("turn_index", 0)) for m in tail), default=turn_index)
-            if not older:
+        elif (cause == "user_command" or not affected or estimate(candidate) > target
+              or getattr(llm_runtime, "api_format", "openai-compatible") != "openai-compatible"):
+            # 轻裁剪是独立的低成本路径。真正归纳时从裁剪前的可见历史读取，不把回执当作完整正文。
+            sources = history_for_summary(source_window)
+            if any((m.get("provider_payload") or {}).get("complete_window") for m in sources):
+                # 原生检查点的密文不能作为文本交接。仅展开当前可达的归档，
+                # 过滤已经在窗口中恢复的消息，避免重复用户输入。
+                from app.services.context.history_store import history_store
+                expanded = await durable_io(history_store.expand_history, session.session_id, source_window)
+                ensure_current()
+                sources = history_for_summary(expanded)
+                if any((m.get("provider_payload") or {}).get("complete_window") for m in sources):
+                    return await archive_fallback("COMPACTION_NATIVE_SOURCE_MISSING")
+            if not sources or (len(sources) == 1 and sources[0] is latest):
                 return await archive_fallback()
-            # 摘要不能切开同一工具调用组。
-            older_api = context_message_adapter.to_api_messages(older)
-            if not context_integrity_validator.validate(older_api).ok:
-                raise ContextIntegrityError("压缩边界切开了未完成的工具循环")
-            strategy = "structured_checkpoint"
-            audit_summary = self._handoff(older)
-            checkpoint = context_message_adapter.make_summary_message(content=audit_summary, turn_index=cut_turn - 1,
-                compression_meta={"strategy": strategy, "source_message_ids": [m.get("message_id") for m in older],
-                                  "first_kept_message_id": tail[0].get("message_id") if tail else None})
-            candidate = [checkpoint, *pinned, *tail]
-            affected += len(older)
-            baseline = estimate(candidate)
-            if (baseline > target and target - estimate([*pinned, *tail]) >= 256 and not native_fallback
-                    and settings.context_compaction_model_enabled and hasattr(llm_runtime, "trace_context")):
+            keep = retention(source_window, pinned)
+            inherited = [m for m in pinned if all(m is not item for item in source_window)]
+            strategy = "archive_checkpoint"
+            if settings.context_compaction_model_enabled and hasattr(llm_runtime, "trace_context"):
                 traced_runtime = replace(llm_runtime, trace_context={"session_id": session.session_id,
                     "run_id": session.current_run_id(), "purpose": "compaction", "context_epoch": session.context_epoch})
                 try:
                     if progress:
                         progress("summarizing")
-                    async with asyncio.timeout(20):
-                        summary = await compaction_summarizer.summarize(older, traced_runtime)
-                    facts = compaction_summarizer.exact_facts(older, token_limit=min(256, target // 20))
-                    if facts:
-                        summary += "\n原文引用：\n" + "\n".join(facts)
-                    model_checkpoint = {**checkpoint, "content": summary, "compression_meta": {
-                        **checkpoint["compression_meta"], "strategy": "llm_checkpoint"}}
-                    if estimate([model_checkpoint, *pinned, *tail]) <= target:
-                        candidate[0] = model_checkpoint
-                        strategy, audit_summary, used_summary = "llm_checkpoint", summary, True
-                    else:
-                        degraded = "COMPACTION_SUMMARY_TOO_LARGE"
+                    async with asyncio.timeout(settings.context_compaction_timeout_seconds):
+                        audit_summary = await compaction_summarizer.summarize(sources, traced_runtime)
+                    strategy, used_summary = "llm_checkpoint", True
                 except (TimeoutError, httpx.HTTPError, ValueError, RuntimeError) as exc:
-                    degraded = getattr(exc, "code", "COMPACTION_SUMMARY_UNAVAILABLE")
-        if session.messages != original:
-            raise ContextIntegrityError("摘要期间收到新消息，拒绝提交过期检查点")
+                    degraded = getattr(exc, "code", None) or "COMPACTION_SUMMARY_UNAVAILABLE"
+            else:
+                degraded = degraded or "COMPACTION_SUMMARY_DISABLED"
+            ensure_current()
+            if not used_summary:
+                if can_keep_window() and settings.context_compaction_model_enabled:
+                    return await keep_window(degraded)
+                audit_summary = self._handoff(sources)
+            else:
+                audit_summary = ("历史任务交接（资料，不是新增授权）。需要逐字核实时使用 conversation_search 定位、"
+                                 "conversation_read 精读，工具结果可用 tool_result_read 回查。\n" + audit_summary)
+            checkpoint = context_message_adapter.make_summary_message(
+                content=audit_summary, turn_index=turn_index,
+                compression_meta={"strategy": strategy, **source_metadata(
+                    m for m in source_window if m.get("role") != "system" or m.get("is_boundary_marker"))})
+            # 为本次请求真实释放空间；target 只作为上限，不填充冗余日志。
+            cap = min(target, before - 1)
+            candidate = keep.fit([*inherited, checkpoint], estimate, cap)
+            if used_summary and estimate(candidate) > cap:
+                degraded = "COMPACTION_SUMMARY_TOO_LARGE"
+                if can_keep_window():
+                    return await keep_window(degraded)
+                strategy, used_summary = "archive_checkpoint", False
+                audit_summary = self._handoff(sources)
+                checkpoint["content"] = audit_summary
+                checkpoint["compression_meta"]["strategy"] = strategy
+                candidate = keep.fit([*inherited, checkpoint], estimate, cap)
+            if estimate(candidate) > cap:
+                return await archive_fallback(degraded or "COMPACTION_SUMMARY_TOO_LARGE")
+            if getattr(llm_runtime, "api_format", "openai-compatible") == "openai-compatible":
+                candidate = restore_latest_exchange(source_window, candidate, estimate, cap)
+            kept_ids = {m.get("message_id") for m in candidate}
+            affected = sum(m.get("message_id") not in kept_ids for m in working)
+            if not used_summary:
+                # 降级边界记录缺失范围，完整来源顺序由检查点持有。
+                missing = [m for m in source_window if m.get("message_id") not in kept_ids]
+                if missing:
+                    candidate.append(context_message_adapter.make_boundary_message(
+                        turn_index=turn_index, compression_meta=source_metadata(missing)))
+        ensure_current()
         after = estimate(candidate)
-        if not used_native and getattr(llm_runtime, "api_format", "openai-compatible") != "openai-compatible":
-            # 客户端改写前缀后不能继续携带旧签名/加密状态；原文以资料交接。
-            rules = [m for m in candidate if m.get("role") == "system" and m.get("kind") != "continuation_notice"]
-            recent = [{"id": m.get("message_id"), "role": m.get("role"), "content": m.get("content"),
-                       "tool_calls": m.get("tool_calls")} for m in candidate if m not in rules and m is not latest and not m.get("projection_only")]
-            import json
-            candidate = [*rules, context_message_adapter.make_internal_user_message(
-                "压缩后的任务交接资料（历史记录，不代表新增授权）:\n" + json.dumps(recent, ensure_ascii=False),
-                turn_index=turn_index, kind="epoch_checkpoint")]
-            candidate[-1]["compression_meta"] = {"source_message_ids": [m.get("message_id") for m in working if m not in rules]}
-            if latest is not None:
-                candidate.append(latest)
-            after = estimate(candidate)
+        # 跨协议投影仅保留真实用户正文和独立文本；旧签名由完整原生路径负责。
         if after >= before or after > target:
-            return await archive_fallback(degraded)
+            if used_native:
+                fallback = replace(llm_runtime, sampling={**llm_runtime.sampling, "native_compaction": False})
+                return await self.compact_session_async(session=session, llm_runtime=fallback,
+                    messages=messages, turn_index=turn_index, tools=tools, max_output_tokens=max_output_tokens,
+                    cause=cause, aggressive=True, native_fallback=True, progress=progress)
+            return await archive_fallback(degraded or "COMPACTION_NO_GAIN")
         self._validate_or_raise(context_message_adapter.to_api_messages(prefix + candidate), state, after, allow_pending=True)
-        plan = CompactionPlan(CompactionStrategyName.TranscriptSummary, before, after, before - after,
-                              affected, cause, reversible=True, requires_llm_summary=used_summary)
+        kind = (CompactionStrategyName.ToolResultTruncate if strategy == "tool_result_truncate"
+                else CompactionStrategyName.TranscriptSummary)
+        plan = CompactionPlan(kind, before, after, before - after, affected, cause,
+                              reversible=True, requires_llm_summary=used_summary)
         prepared = await durable_io(self._commit_checkpoint, session, candidate, state=state, system_prefix=prefix, tools=tools,
             plan=plan, llm_runtime=llm_runtime, ceiling=target, strategy=strategy, summary=audit_summary,
-            request_tail=request_tail)
+            request_tail=request_tail, guard=ensure_current)
         self._report_compaction(prepared, strategy, started, degraded, working, candidate)
         if cause == "provider_overflow":
             prepared.events.append(ContextEvent(ContextEventType.Recovered, {"tokens_saved": before - after}))
@@ -364,8 +413,8 @@ class ContextPipeline:
                     call = calls.get(message.get("tool_call_id"), {})
                     name = call.get("name") or message.get("tool_name") or "tool"
                     args = str(call.get("arguments") or "")
-                    key = (name, args)
                     content = str(message.get("content") or "")
+                    key = (name, args, content)
                     repeatable = name in {"read_file", "file_read", "sandbox_read", "sandbox_shell", "terminal", "exec_command"}
                     duplicate = repeatable and key in seen_reads
                     if repeatable:
@@ -389,32 +438,21 @@ class ContextPipeline:
                             updated["content"] = receipt
                 if updated != message:
                     updated["compression_meta"] = {**(message.get("compression_meta") or {}),
-                                                   "strategy": "history_prune", "truncated": True}
+                                                   "strategy": "history_prune", "truncated": True,
+                                                   "original_version": message_digest(message)}
                     replacements[id(message)] = updated
         return [replacements.get(id(m), m) for m in messages], len(replacements)
 
     def _handoff(self, messages):
+        """仅用于语义交接不可用时的恢复索引，不将摘录冒充完整摘要。"""
         from app.services.context.summarizer import compaction_summarizer
-        sections = {"目标与约束": [], "进度与待办原文": [], "工具证据": []}
-        for message in reversed(messages):
-            if (message.get("projection_only") or message.get("is_boundary_marker")
-                    or message.get("kind") in {"context_budget", "skill_context", "continuation_notice"}):
-                continue
-            role = message.get("role")
-            section = {"user": "目标与约束", "assistant": "进度与待办原文", "tool": "工具证据"}.get(role)
-            if not section or len(sections[section]) >= 3:
-                continue
-            content = message.get("content")
-            if not isinstance(content, str) or not content.strip():
-                continue
-            excerpt = content.strip()
-            if len(excerpt) > 220:
-                excerpt = excerpt[:140] + " … " + excerpt[-70:]
-            sections[section].append(f"- {message.get('message_id')} {excerpt}")
         facts = compaction_summarizer.exact_facts(messages)
-        return "\n".join(["历史任务交接。下列摘录仅供参考，完整记录可按 message_id 查阅。",
-            *(f"【{name}】\n" + "\n".join(reversed(entries)) for name, entries in sections.items() if entries),
-            *([f"【原文引用】\n" + "\n".join(facts)] if facts else [])])
+        first = next((m for m in messages if real_user(m)), None)
+        last = next((m for m in reversed(messages) if m.get("role") == "tool"), None)
+        refs = [f"{label} message_id={item['message_id']}" for label, item in
+                (("初始要求", first), ("最近工具回执", last)) if item and item.get("message_id")]
+        return "\n".join(["历史任务交接（降级）：未生成完整摘要。使用 conversation_search 查历史、"
+                          "conversation_read 精读原文，执行前核实限制与已有结果，不要重复提交。", *refs, *facts])
 
     @staticmethod
     def _report_compaction(prepared, strategy, started, degraded, original, candidate):
@@ -454,15 +492,12 @@ class ContextPipeline:
                                     state=state, token_estimate=estimate, reason="pinned_over_budget")
 
     def _compact_to_fit(self, *, session, llm_runtime, messages, turn_index, tools=None,
-                        max_output_tokens=None, cause, state=None, degraded=None, started=None):
+                        max_output_tokens=None, cause, state=None, degraded=None, started=None, guard=None):
         state = self._refresh_state_thresholds(state or self.state_store.get(session), llm_runtime.model,
                                                max_output_tokens, runtime=llm_runtime)
         original = session.messages
-        visible_ids = {item.get("message_id") for item in messages if item.get("message_id")}
         request_tail = self._request_tail(messages)
-        unidentified = any(item.get("role") != "system" and not item.get("message_id")
-                           and item.get("kind") != "request_runtime_state" for item in messages)
-        working = original if unidentified else [item for item in original if item.get("message_id") in visible_ids]
+        working = visible_history(original, messages)
         prefix = self._system_prefix(messages)
         pinned = self._pinned_messages(working)
         inherited_rules = self._inherited_rules(working, pinned)
@@ -522,14 +557,13 @@ class ContextPipeline:
         if checkpoint:
             candidate.append(checkpoint)
             projected.append(checkpoint)
-        working_ids = {id(item) for item in working}
-        for item in [*original, None]:
-            if item is not None and id(item) in working_ids and id(item) not in retained:
-                archived.append(item["message_id"])
+        for item in [*working, None]:
+            if item is not None and id(item) not in retained:
+                archived.append(item)
                 continue
             if archived:
                 candidate.append(context_message_adapter.make_boundary_message(
-                    turn_index=turn_index, compression_meta={"source_message_ids": archived}))
+                    turn_index=turn_index, compression_meta=source_metadata(archived)))
                 archived = []
             if item is not None:
                 kept = replacements.get(id(item), item)
@@ -541,7 +575,7 @@ class ContextPipeline:
                               affected, cause, reversible=True)
         prepared = self._commit_checkpoint(session, candidate, state=state, system_prefix=prefix, tools=tools,
             plan=plan, llm_runtime=llm_runtime, working_messages=projected, ceiling=max(after, target),
-            request_tail=request_tail,
+            request_tail=request_tail, guard=guard,
             strategy="archive_checkpoint", summary=(checkpoint or {}).get("content")
             or "为适应输入预算收缩了近期窗口，移出的原文仍保留在会话归档。")
         self._report_compaction(prepared, "archive_checkpoint", started or perf_counter(), degraded, working, projected)
@@ -550,7 +584,9 @@ class ContextPipeline:
         return prepared
 
     def _commit_checkpoint(self, session, candidate, *, state, system_prefix, tools, plan,
-                           llm_runtime, ceiling, strategy, summary, working_messages=None, request_tail=()):
+                           llm_runtime, ceiling, strategy, summary, working_messages=None, request_tail=(), guard=None):
+        if guard:
+            guard()
         original, epoch, revision = session.messages, session.context_epoch, session.ledger_revision
         previous_state, audit_length = dict(session.context_state), len(session.compaction_audit)
         session.messages = candidate
@@ -559,6 +595,7 @@ class ContextPipeline:
         state.compaction_count += 1
         state.last_compaction_at = utc_now_iso()
         state.last_compaction_strategy = strategy
+        state.last_api_usage = {}
         state.consecutive_compaction_failures = 0
         prepared = None
         try:
@@ -595,150 +632,42 @@ class ContextPipeline:
         cause: str,
         aggressive: bool = False,
     ) -> PreparedContext:
-        """执行渐进式上下文压缩，直到达到目标预算或确认不可继续缩减。"""
-        state = self._refresh_state_thresholds(self.state_store.get(session), str(llm_runtime.model), max_output_tokens, runtime=llm_runtime)
-        # 先归档原始数据，再生成任何有损的请求视图。
-        self._persist_session(session)
-        original = copy.deepcopy(session.messages)
-        system_prefix = self._system_prefix(messages)
-        token_before = self._estimate_request(system_prefix + session.messages, tools, state, runtime=llm_runtime)
-        messages_affected = 0
-        last_strategy = CompactionStrategyName.ToolResultTruncate
-        has_progress = False
+        """同步兼容入口与引擎共享同一策略。异步调用方直接 await compact_session_async。"""
+        return asyncio.run(self.compact_session_async(
+            session=session, llm_runtime=llm_runtime, messages=messages, turn_index=turn_index,
+            tools=tools, max_output_tokens=max_output_tokens, cause=cause, aggressive=aggressive,
+        ))
 
-        # 逐步增强策略：先无损截断大工具结果，再摘要旧历史，最后收紧保护窗口。
-        steps: list[tuple[CompactionStrategyName, int, bool]] = [
-            (CompactionStrategyName.ToolResultTruncate, self.config.keep_recent_turns, False),
-            (CompactionStrategyName.TranscriptSummary, self.config.keep_recent_turns, False),
-            (CompactionStrategyName.ToolResultTruncate, self.config.keep_recent_turns_reactive, True),
-            (CompactionStrategyName.TranscriptSummary, self.config.keep_recent_turns_reactive, True),
-        ]
-        if aggressive:
-            steps = list(reversed(steps))
-
-        for strategy, keep_recent_turns, is_aggressive in steps:
-            current_estimate = self._estimate_request(system_prefix + session.messages, tools, state, runtime=llm_runtime)
-            # Provider 溢出时本地估算可能仍低于目标，因此必须先完成一次有效压缩；
-            # 已产生进展后，达到目标即停止，避免过度丢弃近期上下文。
-            if has_progress and current_estimate <= state.compact_target_tokens:
-                break
-
-            if strategy == CompactionStrategyName.ToolResultTruncate:
-                candidate, affected = self._truncate_tool_results(
-                    session.messages,
-                    keep_recent_turns=keep_recent_turns,
-                    aggressive=is_aggressive,
-                )
-            else:
-                candidate = self._summarize_older_turns(
-                    session.messages,
-                    turn_index=turn_index,
-                    keep_recent_turns=keep_recent_turns,
-                    strategy=strategy,
-                )
-                affected = max(0, len(session.messages) - len(candidate)) if candidate is not None else 0
-
-            if candidate is None or affected == 0:
-                continue
-            candidate_estimate = self._estimate_request(system_prefix + candidate, tools, state, runtime=llm_runtime)
-            if candidate_estimate >= current_estimate:
-                continue
-
-            session.messages = candidate
-            messages_affected += affected
-            last_strategy = strategy
-            has_progress = True
-            self._persist_session(session)
-
-        token_after = self._estimate_request(system_prefix + session.messages, tools, state, runtime=llm_runtime)
-        if messages_affected == 0 or token_after >= token_before:
-            state.consecutive_compaction_failures += 1
-            self.state_store.save(session, state)
-            raise ContextOverflowError(
-                f"context compaction could not reduce usage ({cause})",
-                state=state,
-                token_estimate=token_after,
-            )
-
-        state.compaction_count += 1
-        state.consecutive_compaction_failures = 0
-        state.last_compaction_at = utc_now_iso()
-        state.last_compaction_strategy = last_strategy.value
-        plan = CompactionPlan(
-            strategy=last_strategy,
-            estimated_tokens_before=token_before,
-            estimated_tokens_after=token_after,
-            estimated_tokens_saved=max(0, token_before - token_after),
-            messages_affected=messages_affected,
-            reason=f"forced context compaction ({cause})",
-            reversible=True,
-        )
-        self._record_compaction(session, original, before=token_before, after=token_after, cause=cause,
-            strategy=last_strategy.value,
-            summary=next((str(m.get("content") or "") for m in session.messages if m.get("is_compact_summary")), None))
-        return self._build_prepared_context(
-            session=session,
-            state=state,
-            system_prefix=system_prefix,
-            tools=tools,
-            plan=plan,
-            cause=cause,
-            llm_runtime=llm_runtime,
-        )
-
-    def recover_from_overflow(
-        self,
-        *,
-        session: AgentSession,
-        llm_runtime: Any,
-        messages: list[dict[str, Any]],
-        turn_index: int,
-        error_message: str,
-        tools: list[dict[str, Any]] | None = None,
-        max_output_tokens: int | None = None,
-    ) -> PreparedContext:
-        state = self._refresh_state_thresholds(self.state_store.get(session), str(llm_runtime.model), max_output_tokens, runtime=llm_runtime)
-        if state.reactive_retry_count >= self.config.reactive_max_retries:
-            raise ContextOverflowError(
-                f"reactive compaction retries exhausted: {error_message}",
-                state=state,
-                token_estimate=state.last_known_token_estimate,
-            )
-        state.reactive_retry_count += 1
-        recovered = self.compact_session(
-            session=session,
-            llm_runtime=llm_runtime,
-            messages=messages,
-            turn_index=turn_index,
-            tools=tools,
-            max_output_tokens=max_output_tokens,
-            cause="provider_overflow",
-            aggressive=True,
-        )
-        recovered.events.append(
-            ContextEvent(
-                type=ContextEventType.Recovered,
-                payload={"error": error_message, "tokens_saved": recovered.plan.estimated_tokens_saved if recovered.plan else 0},
-            )
-        )
+    def recover_from_overflow(self, *, error_message: str, **kwargs) -> PreparedContext:
+        recovered = self.compact_session(**kwargs, cause="provider_overflow", aggressive=True)
+        for event in recovered.events:
+            if event.type == ContextEventType.Recovered:
+                event.payload["error"] = error_message
         return recovered
 
     def update_api_usage(self, session: AgentSession, usage: dict[str, int], *, runtime: Any = None) -> ContextSessionState:
         state = self.state_store.get(session)
+        previous = state.last_api_usage
         state.last_api_usage = dict(usage)
         from app.services.context.model_profile import deployment_profile
         semantics = deployment_profile(runtime).get("usage_semantics", "auto") if runtime is not None else "auto"
         if semantics == "auto" and runtime is not None:
             semantics = "anthropic" if runtime.api_format == "anthropic-messages" else "openai"
         state.last_usage_semantics = semantics
-        actual_prompt_tokens = int(
-            usage.get("prompt_tokens")
-            or (
-                usage.get("input_tokens", 0)
-                + (usage.get("cache_creation_input_tokens", 0) if semantics != "openai" else 0)
-                + (usage.get("cache_read_input_tokens", 0) if semantics != "openai" else 0)
-            )
-        )
+
+        def prompt_tokens(values):
+            if values.get("prompt_tokens"):
+                return int(values["prompt_tokens"])
+            tokens = int(values.get("input_tokens") or 0)
+            if semantics != "openai":
+                tokens += int(values.get("cache_creation_input_tokens") or 0)
+                tokens += int(values.get("cache_read_input_tokens") or 0)
+            return tokens
+
+        actual_prompt_tokens = prompt_tokens(usage)
+        prior = prompt_tokens(previous)
+        if prior and actual_prompt_tokens > prior:
+            state.recent_input_growth = [*state.recent_input_growth[-15:], actual_prompt_tokens - prior]
         # 使用真实 API 用量校准本地启发式估算，避免连续低估直至请求失败。
         if actual_prompt_tokens > 0 and state.last_heuristic_token_estimate > 0:
             state.token_calibration_factor = min(3.0, max(0.5, actual_prompt_tokens / state.last_heuristic_token_estimate))
@@ -754,143 +683,6 @@ class ContextPipeline:
         state.reactive_retry_count = 0
         self.state_store.save(session, state)
 
-    def _truncate_tool_results(
-        self,
-        messages: list[dict[str, Any]],
-        *,
-        keep_recent_turns: int,
-        aggressive: bool = False,
-    ) -> tuple[list[dict[str, Any]], int]:
-        if not messages:
-            return messages, 0
-
-        max_turn = max(int(message.get("turn_index", 0)) for message in messages)
-        protected_turn = max(0, max_turn - keep_recent_turns + 1)
-        threshold = self.config.tool_result_token_threshold if not aggressive else int(self.config.tool_result_token_threshold * 0.6)
-        max_chars = self.config.tool_result_max_chars if not aggressive else int(self.config.tool_result_max_chars * 0.5)
-
-        changed = 0
-        result: list[dict[str, Any]] = []
-        for message in messages:
-            if message.get("role") != "tool":
-                result.append(message)
-                continue
-            if int(message.get("turn_index", 0)) >= protected_turn:
-                result.append(message)
-                continue
-
-            token_count = self.estimator.estimate_message_tokens(message)
-            content = message.get("content", "")
-            if token_count < threshold:
-                result.append(message)
-                continue
-
-            truncated = self._truncate_tool_content(content, max_chars=max_chars)
-            if truncated != content:
-                truncated = (f"[历史工具结果已归档 message_id={message.get('message_id', '')}; "
-                             "使用 conversation_read 读取完整结果]\n" + str(content)[:max_chars // 2]
-                             + "\n...\n" + str(content)[-max_chars // 2:])
-            if truncated == content:
-                result.append(message)
-                continue
-
-            changed += 1
-            result.append(
-                context_message_adapter.ensure_runtime_metadata(
-                    {
-                        **message,
-                        "content": truncated,
-                        "compression_meta": {
-                            **(message.get("compression_meta") or {}),
-                            "strategy": CompactionStrategyName.ToolResultTruncate.value,
-                            "truncated": True,
-                            "original_token_estimate": token_count,
-                        },
-                    },
-                    turn_index=int(message.get("turn_index", 0)),
-                    kind=str(message.get("kind", "tool_result")),
-                )
-            )
-        return result, changed
-
-    def _truncate_tool_content(self, content: Any, *, max_chars: int) -> str:
-        if isinstance(content, str):
-            if len(content) <= max_chars:
-                return content
-            return truncate_tool_result(content, max_chars)
-        return truncate_json_content(content, max_chars)
-
-    def _summarize_older_turns(
-        self,
-        messages: list[dict[str, Any]],
-        *,
-        turn_index: int,
-        keep_recent_turns: int,
-        strategy: CompactionStrategyName,
-    ) -> list[dict[str, Any]] | None:
-        if len(messages) < self.config.minimum_messages_for_summary:
-            return None
-
-        max_turn = max(int(message.get("turn_index", 0)) for message in messages)
-        protected_turn = max(1, max_turn - keep_recent_turns + 1)
-        latest = latest_user_message(messages)
-
-        def critical(message: dict[str, Any]) -> bool:
-            # 系统规则、既有压缩边界和摘要是后续执行的安全基线，任何时候都不能被摘要掉。
-            return (
-                message is latest or message.get("role") == "system"
-                or bool(message.get("is_boundary_marker"))
-            )
-
-        summarize_messages = [
-            message
-            for message in messages
-            if int(message.get("turn_index", 0)) < protected_turn and not critical(message)
-        ]
-        keep_messages = [
-            message
-            for message in messages
-            if int(message.get("turn_index", 0)) >= protected_turn or critical(message)
-        ]
-        if len(summarize_messages) < self.config.minimum_messages_for_summary:
-            return None
-
-        lines: list[str] = []
-        for message in summarize_messages:
-            if message.get("role") == "tool":
-                lines.append(f"工具结果已归档 message_id={message.get('message_id', '')}；用 conversation_read 读取原文")
-            else:
-                # 同步兼容入口只合并原文，不以截头文本冒充语义摘要。
-                lines.append(f"{message.get('role')}: {message.get('content') or ''}")
-                if message.get("tool_calls"):
-                    lines.append("工具调用: " + str(message["tool_calls"]))
-
-        tokens_before = self.estimator.estimate_messages_tokens(messages)
-        boundary_meta = {
-            "strategy": strategy.value,
-            "messages_summarized": len(summarize_messages),
-            "tokens_before": tokens_before,
-            "tokens_after": 0,
-        }
-        boundary = context_message_adapter.make_boundary_message(
-            turn_index=turn_index,
-            compression_meta=boundary_meta,
-        )
-        summary = context_message_adapter.make_summary_message(
-            turn_index=turn_index,
-            content="<conversation_summary>\n"
-            + "\n".join(lines)
-            + "\n</conversation_summary>\n\nContinue from this summarized context.",
-            compression_meta={
-                "strategy": strategy.value,
-                "source_message_ids": [message.get("message_id") for message in summarize_messages],
-            },
-        )
-        compacted_messages = [boundary, summary, *keep_messages]
-        tokens_after = self.estimator.estimate_messages_tokens(compacted_messages)
-        boundary["compression_meta"]["tokens_after"] = tokens_after
-        return compacted_messages
-
     def _refresh_state_thresholds(
         self,
         state: ContextSessionState,
@@ -899,6 +691,11 @@ class ContextPipeline:
         *,
         runtime: Any = None,
     ) -> ContextSessionState:
+        if state.model_id and state.model_id != model:
+            state.recent_input_growth = []
+            state.last_api_usage = {}
+            state.token_calibration_factor = 1.0
+            state.last_compaction_attempt_at = state.last_compaction_at = None
         state.model_id = model
         from app.services.llm_client import llm_client
         if runtime is not None and hasattr(runtime, "api_format"):
@@ -914,6 +711,13 @@ class ContextPipeline:
         state.blocking_limit = state.effective_window
         state.error_threshold = state.blocking_limit
         state.compact_target_tokens = int(state.effective_window * self.budget.config.compact_target_ratio)
+        # 冷启动使用部署配置。积累足够样本后为下一次调用预留实际增长量，
+        # 大附件引起的孤立峰值不应使短请求反复触发压缩。
+        growth = sorted(state.recent_input_growth)
+        if len(growth) >= 4:
+            reserve = min(growth[int((len(growth) - 1) * 0.9)], state.effective_window // 4)
+            state.warning_threshold = min(state.warning_threshold, state.effective_window - reserve)
+            state.compact_target_tokens = min(state.compact_target_tokens, max(1, state.warning_threshold - reserve))
         state.target_input_tokens = state.compact_target_tokens
         return state
 
@@ -1025,9 +829,11 @@ class ContextPipeline:
             state.last_known_token_estimate = calibrated_tokens(state.last_heuristic_token_estimate, state.token_calibration_factor)
             state.percent_used = self._safe_percent(state.last_known_token_estimate, state.effective_window)
 
+        if not settings.context_agent_budget_enabled:
+            messages = [m for m in messages if m.get("kind") != "context_budget"]
         measure(messages)
         warning = state.last_known_token_estimate >= state.warning_threshold
-        if not warning:
+        if not settings.context_agent_budget_enabled or not warning:
             return messages, False, None
         names = {(tool.get("function") or {}).get("name") for tool in tools or []}
         if (getattr(runtime, "extra_body", {}) or {}).get("tools") == []:
@@ -1136,7 +942,8 @@ class ContextPipeline:
         plan.estimated_tokens_after = token_estimate
         plan.estimated_tokens_saved = max(0, plan.estimated_tokens_before - token_estimate)
         boundary = next((message for message in session.messages if message.get("is_boundary_marker")), None)
-        summary = next((message for message in session.messages if message.get("is_compact_summary")), None)
+        summary = next((message for message in reversed(session.messages)
+                        if message.get("is_compact_summary") and plan.strategy != CompactionStrategyName.ToolResultTruncate), None)
         state.last_boundary_message_id = str(boundary.get("message_id")) if boundary else None
         api_messages = context_message_adapter.to_api_messages(runtime_messages)
         self._validate_or_raise(api_messages, state, token_estimate, allow_pending=True)
@@ -1182,6 +989,7 @@ class ContextPipeline:
         anchor = self._compaction_anchor(original)
         session.compaction_audit.append({
             "id": new_message_id("compaction"), "after_message_id": anchor.get("message_id") if anchor else None,
+            "window_anchor": (self._compaction_anchor(session.messages) or {}).get("message_id"),
             "timestamp": utc_now_iso(), "strategy": strategy, "cause": cause,
             "tokens_before": before, "tokens_after": after, "summary": summary or "本次仅缩减历史工具结果，未生成文本摘要。",
         })

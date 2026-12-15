@@ -15,6 +15,17 @@ from app.services.store import store_service
 from app.core.config import settings
 
 
+def message_digest(message: dict) -> str:
+    """与 capture 写入 context_records 的规范 JSON 保持一致。"""
+    encoded = json.dumps(message, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def source_metadata(messages) -> dict:
+    versions = {m["message_id"]: message_digest(m) for m in messages if m.get("message_id")}
+    return {"source_message_ids": list(versions), "source_versions": versions}
+
+
 class HistoryStore:
     def __init__(self) -> None:
         self._cache_lock = threading.Lock()
@@ -320,7 +331,13 @@ class HistoryStore:
         visited: set[str] = set()
         with store_service._connect() as conn:
 
-            def archived(message_id):
+            def archived(message_id, version=None):
+                if version:
+                    row = conn.execute(
+                        "SELECT payload FROM context_records WHERE session_id=? AND message_id=? AND digest=?",
+                        (session_id, message_id, version),
+                    ).fetchone()
+                    return self._decode(row["payload"]) if row else None
                 for row in conn.execute("SELECT payload FROM context_records WHERE session_id=? AND message_id=? ORDER BY seq DESC", (session_id, message_id)):
                     item = self._decode(row["payload"])
                     if not (item.get("compression_meta") or {}).get("truncated"):
@@ -338,12 +355,14 @@ class HistoryStore:
                     visited.add(key)
                 metadata = item.get("compression_meta") or {}
                 sources = metadata.get("source_message_ids") or []
-                expanded = [source for source_id in sources if source_id and (source := archived(str(source_id))) is not None]
+                versions = metadata.get("source_versions") or {}
+                expanded = [source for source_id in sources if source_id and str(source_id) not in visited
+                            and (source := archived(str(source_id), versions.get(source_id))) is not None]
                 if expanded:
                     pending.extend(reversed(expanded))
                     continue
                 if metadata.get("truncated") and key:
-                    item = archived(key) or item
+                    item = archived(key, metadata.get("original_version")) or item
                 result.append(item)
         return result
 

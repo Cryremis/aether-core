@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import copy
 import json
 from dataclasses import replace
 
@@ -101,6 +100,7 @@ def test_length_continuation_has_one_persisted_ui_projection(monkeypatch, tmp_pa
 
 
 def test_native_compaction_tool_waits_until_call_results_are_closed(monkeypatch, tmp_path, checkpoint_model):
+    monkeypatch.setattr("app.core.config.settings.context_agent_budget_enabled", True)
     initialize_store(tmp_path)
     config = replace(make_runtime_config(), api_format="openai-responses")
     setup_client(monkeypatch, config)
@@ -191,7 +191,6 @@ def test_native_rule_injection_enters_epoch_before_replaying_signature(monkeypat
     initialize_store(tmp_path)
     config = replace(make_runtime_config(), api_format="openai-responses")
     setup_client(monkeypatch, config)
-    original_execute = tool_service.execute
 
     async def inject(session, name, arguments, **kwargs):
         return ToolExecutionResult.success("loaded", "skill loaded", injected_messages=[{"role": "system", "content": "active skill rule"}])
@@ -225,7 +224,7 @@ def test_epoch_from_opaque_checkpoint_recovers_original_task_and_ui_sources(tmp_
     assert history_store.expand_history("opaque", session.messages)[0]["message_id"] == original["message_id"]
 
 
-def test_summary_uses_single_bounded_request_independent_of_output_schema(monkeypatch):
+def test_summary_covers_full_input_independent_of_output_schema(monkeypatch):
     from app.services.context.summarizer import compaction_summarizer
     from app.services.llm_client import llm_client
     labels = "【目标】task【约束与事实】fact【已完成与证据】done【待办与疑问】todo"
@@ -238,7 +237,7 @@ def test_summary_uses_single_bounded_request_independent_of_output_schema(monkey
         assert not tools
         assert config.sampling.get("stop") is None
         assert config.sampling.get("reasoning_effort") is None
-        assert len(messages[1]["content"]) < 1000
+        assert messages[1]["content"]
         return {"content": labels}
 
     monkeypatch.setattr(llm_client, "create_chat_completion", summarize)
@@ -246,7 +245,7 @@ def test_summary_uses_single_bounded_request_independent_of_output_schema(monkey
     result = asyncio.run(compaction_summarizer.summarize([{"role": "user", "content": "中" * 20000}], config))
     assert all(label in result for label in ("【目标】", "【待办与疑问】"))
     assert len(result) < 300
-    assert len(seen) == 1
+    assert "中" * 20000 in "".join(request[1]["content"] for _, request, _ in seen)
 
 
 @pytest.mark.parametrize(("api_format", "extra_body", "expected"), [
@@ -293,7 +292,7 @@ def test_compaction_does_not_reintroduce_filtered_subagent_data(monkeypatch, che
     monkeypatch.setattr("app.services.context.summarizer.compaction_summarizer.summarize", summarize)
     asyncio.run(pipeline.compact_session_async(session=session, llm_runtime=make_runtime_config(),
         messages=[{"role": "system", "content": "root"}, *visible], turn_index=14, max_output_tokens=1000))
-    assert not seen
+    assert seen
     assert "DESTROYED_SUBAGENT_SECRET" not in json.dumps(seen)
     assert "DESTROYED_SUBAGENT_SECRET" not in json.dumps(session.messages)
 
@@ -656,6 +655,7 @@ def test_live_tool_cancel_retains_unknown_receipt_and_does_not_rerun(monkeypatch
 
 
 def test_native_compaction_closes_an_entire_multi_call_batch(monkeypatch, tmp_path, checkpoint_model):
+    monkeypatch.setattr("app.core.config.settings.context_agent_budget_enabled", True)
     from app.services.context.context_pipeline import context_pipeline
     from app.services.context.provider_adapters import binding
     initialize_store(tmp_path)
