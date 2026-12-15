@@ -2252,3 +2252,19 @@ async function streamSse(
     throw new Error(`对话请求失败: ${detail}`);
   }
 }
+
+export type MemorySettings = { use_memory: boolean; auto_learn: boolean; search_history: boolean; temporary: boolean };
+export type PersonalMemory = {
+  id: string; content: string; state: "active" | "paused";
+};
+export type MemoryData = { instructions: string; settings: MemorySettings; total: number; matched: number; page: number; page_size: number; entries: PersonalMemory[] };
+
+export async function requestMemory(sessionId?: string, path = "", method = "GET", body?: object, page = 1, q = ""): Promise<MemoryData> {
+  const query = new URLSearchParams({ page: String(page) });
+  if (sessionId) query.set("session_id", sessionId);
+  const response = await apiFetch("/me/memory" + path + "?" + query, {
+    method, headers: { "Content-Type": "application/json", "X-Memory-Filter": encodeURIComponent(q) }, body: body ? JSON.stringify(body) : undefined,
+  });
+  if (!response.ok) throw new Error(await readErrorMessage(response, "无法加载个人记忆，请稍后重试"));
+  return response.json();
+}

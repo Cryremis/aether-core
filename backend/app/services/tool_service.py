@@ -20,6 +20,7 @@ import httpx
 from app.core.config import settings
 from app.sandbox.runner import sandbox_runner
 from app.services.artifact_service import artifact_service
+from app.services import personal_history
 from app.services.cross_chat_tools import DEFINITIONS as CROSS_CHAT_TOOLS, available as cross_chat_available, register_cross_chat_tools
 from app.services.durable_io import durable_io
 from app.services.file_service import file_service
@@ -125,6 +126,7 @@ class ToolService:
         self._registry = ToolRegistry()
         self._register_builtin_tools()
         register_cross_chat_tools(self._registry)
+        personal_history.register(self._registry)
         from app.services.skill_tools import register_skill_tools
         register_skill_tools(self._registry)
 
@@ -1153,7 +1155,7 @@ class ToolService:
             name = str(schema.get("function", {}).get("name") or "")
             if not session.subagent_tools_enabled and name in SUBAGENT_TOOL_NAMES:
                 return False
-            if name in CROSS_CHAT_TOOLS and not cross_chat_available(session):
+            if (name in CROSS_CHAT_TOOLS or name in personal_history.TOOLS) and not cross_chat_available(session):
                 return False
             return allowed_tools is None or name in allowed_tools
 
@@ -1364,7 +1366,7 @@ class ToolService:
         fixtures = active_eval_fixtures.get()
         if not settings.context_agent_budget_enabled and tool_name in {"context_compact", "get_context_remaining"}:
             return ToolExecutionResult.failure("tool.forbidden", "上下文由运行时管理", code="TOOL_NOT_ALLOWED", message=tool_name)
-        if tool_name in CROSS_CHAT_TOOLS and not cross_chat_available(session):
+        if (tool_name in CROSS_CHAT_TOOLS or tool_name in personal_history.TOOLS) and not cross_chat_available(session):
             if fixtures is not None:
                 return fixtures.invoke(tool_name, arguments, validation_error="工具不在当前授权范围")
             return ToolExecutionResult.failure("tool.forbidden", "工具不在当前授权范围", code="TOOL_NOT_ALLOWED", message=tool_name)
@@ -1402,7 +1404,10 @@ class ToolService:
                     next_action="按返回的字段路径修正参数后重试；保持对象和数组原生结构，不要反复提交相同输入。")
         if fixtures is not None:
             return fixtures.invoke(tool_name, arguments)
-        if run_id and tool_call_id:
+        # 历史读取必须重新授权。旧工具回执不得绕过删除、临时模式和撤权。
+        from app.services.context.history_store import PRIVATE_READ_TOOLS
+        retain = tool_name not in PRIVATE_READ_TOOLS
+        if retain and run_id and tool_call_id:
             digest = hashlib.sha256(json.dumps([tool_name, arguments], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
             state, saved = await durable_io(history_store.claim_tool, session.session_id, run_id, tool_call_id, digest)
             if saved:
@@ -1414,7 +1419,7 @@ class ToolService:
                     message="该操作已开始但没有完整回执，请先核对实际状态，避免重复副作用")
         result = await self._execute_with_timeout(session, tool_name, arguments, run_id=run_id,
             tool_call_id=tool_call_id, output_event_callback=output_event_callback, catalog_snapshot=catalog_snapshot)
-        if run_id and tool_call_id:
+        if retain and run_id and tool_call_id:
             result = replace(result, result_ref={"run_id": run_id, "tool_call_id": tool_call_id})
             await durable_io(history_store.finish_tool, session.session_id, run_id, tool_call_id, asdict(result))
         return result

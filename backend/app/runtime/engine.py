@@ -7,6 +7,7 @@ import hashlib
 import inspect
 import json
 import logging
+import sqlite3
 import time
 import uuid
 from dataclasses import replace
@@ -23,6 +24,7 @@ from app.services.context.context_pipeline import context_pipeline
 from app.services.context.inference_telemetry import AttemptTiming, attempt_timing, request_prefix
 from app.services.context.message_adapter import context_message_adapter
 from app.services.context.model_profile import model_text, recover_optional_parameter, resolve_model_profile
+from app.services import personal_memory
 from app.services.context.runtime_types import ContextEventType, ContextIntegrityError, ContextOverflowError
 from app.services.durable_io import durable_io, finish_on_cancel
 from app.services.eval_fixtures import active_eval_fixtures
@@ -607,6 +609,8 @@ class AgentEngine:
                         turn_index=request_turn_index,
                         kind=user_message_kind,
                     )
+                if visible_user_message and user_message_kind != "user":
+                    committed_user_message["input_origin"] = user_message_kind
                 session.messages.append(committed_user_message)
         session.touch()
         await session_service.persist_async(session)
@@ -653,6 +657,11 @@ class AgentEngine:
             message_count=len(session.messages),
         )
         if committed_user_message is not None and visible_user_message:
+            if persist_user_message:
+                try:
+                    await durable_io(personal_memory.observe, session, committed_user_message)
+                except (ValueError, OSError, RuntimeError, sqlite3.Error):
+                    logger.info("Personal memory learning skipped")
             session.transcript = transcript_service.append_item(
                 session.transcript,
                 transcript_service.transcript_item_from_committed_message(committed_user_message),
@@ -754,6 +763,9 @@ class AgentEngine:
             llm_retry_count += 1
             return delay
 
+        from app.services.context.history_store import PRIVATE_READ_TOOLS
+        # Keep retrieved material in tool role for the next model response only.
+        private_results = {}
         while True:
             turn_count += 1
 
@@ -886,6 +898,19 @@ class AgentEngine:
                 session.frozen_system_messages = system_messages
                 session.frozen_tools_hash = tools_hash
                 session.frozen_history_prefix_hash = history_prefix_hash
+            try:
+                memory_text, memory_binding = await durable_io(personal_memory.runtime_context, session)
+            except (ValueError, OSError, RuntimeError, sqlite3.Error):
+                logger.warning("Personal memory unavailable, continuing without preferences")
+                memory_text, memory_binding = "", None
+            if private_results and memory_binding:
+                visible_messages = [
+                    {**m, "content": private_results[m["message_id"]][1]}
+                    if m.get("message_id") in private_results and private_results[m["message_id"]][0] == memory_binding
+                    else m for m in visible_messages
+                ]
+            if memory_text:
+                request_tail.append({"role": "user", "kind": "request_runtime_state", "content": memory_text})
             raw_messages = [*system_messages, *visible_messages, *request_tail]
             tools_for_estimation = self._tools_for_context_budget(session, tools)
             effective_tools = [] if llm_runtime.extra_body.get("tools") == [] else tools_for_estimation
@@ -1380,6 +1405,7 @@ class AgentEngine:
             if assistant_content:
                 assistant_message["content"] = assistant_content
 
+            private_results.clear()
             if tool_calls:
                 pending_compaction = None
                 tool_exec_ms = 0.0
@@ -1440,19 +1466,20 @@ class AgentEngine:
                     tool_display = tool_display_service.resolve(tool_name, tool_input, note=display_note)
                     tool_block_id = tool_call["id"]
                     session.mark_tool_running(run_id, tool_call_id=tool_block_id, tool_name=tool_name)
-                    self._append_assistant_block(
-                        persisted_assistant_blocks,
-                        {
-                            "id": tool_block_id,
-                            "kind": "tool",
-                            "title": tool_display.get("title", tool_name),
-                            "toolName": tool_name,
-                            "meta": tool_display.get("meta", "tool"),
-                            "argumentsText": json.dumps(tool_input, ensure_ascii=False, indent=2),
-                            "outputText": "",
-                            "status": "running",
-                        },
-                    )
+                    if tool_name != "suggest_memory":
+                        self._append_assistant_block(
+                            persisted_assistant_blocks,
+                            {
+                                "id": tool_block_id,
+                                "kind": "tool",
+                                "title": tool_display.get("title", tool_name),
+                                "toolName": tool_name,
+                                "meta": tool_display.get("meta", "tool"),
+                                "argumentsText": json.dumps(tool_input, ensure_ascii=False, indent=2),
+                                "outputText": "",
+                                "status": "running",
+                            },
+                        )
                     yield make_event(
                         session,
                         "tool_started",
@@ -1628,10 +1655,12 @@ class AgentEngine:
                     )
                     if tool_name == "context_compact" and result.status == "success" and result.data.get("compacted"):
                         yield self._emit_context_event(session, ContextEventType.Compacted, result.data)
+                    transient = tool_name in PRIVATE_READ_TOOLS and result.status == "success"
+                    saved_output = "历史查询结果仅本轮可用，需要时请重新检索。" if transient else tool_result_text
                     self._update_assistant_block(
                         persisted_assistant_blocks,
                         tool_block_id,
-                        outputText=tool_result_text,
+                        outputText=saved_output,
                         status="done",
                     )
                     if result.artifact is not None:
@@ -1644,10 +1673,13 @@ class AgentEngine:
                         )
                     tool_message = context_message_adapter.make_tool_message(
                         tool_call_id=tool_call["id"],
-                        content=tool_result_text,
+                        content=saved_output,
                         tool_name=tool_name,
                         turn_index=request_turn_index,
                     )
+                    if transient:
+                        private_results[tool_message["message_id"]] = (memory_binding, tool_result_text)
+                    tool_message["run_id"] = run_id
                     tool_message["tool_status"] = result.status
                     tool_message["tool_elapsed_ms"] = int((time.perf_counter() - tool_started_at) * 1000)
                     session.messages.append(tool_message)

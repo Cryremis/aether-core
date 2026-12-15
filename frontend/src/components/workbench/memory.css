@@ -1,0 +1,47 @@
+.settings-dialog.memory-dialog { width: min(730px, 96vw); max-height: 92dvh; overflow: hidden; display: flex; flex-direction: column; }
+.settings-tabs { display: flex; gap: 24px; padding: 0 24px; border-bottom: 1px solid var(--border-color, #dbe3ef); }
+.settings-tabs button { font: inherit; font-size: 14px; color: var(--text-secondary); border: 0; border-bottom: 2px solid transparent; padding: 13px 0; background: transparent; cursor: pointer; }
+.settings-tabs [aria-pressed="true"] { color: var(--accent); border-color: currentColor; font-weight: 600; }
+.memory-panel { padding: 5px 24px 22px; overflow: auto; color: var(--text-primary); font-size: 14px; }
+.memory-option, .memory-head, .memory-actions { display: flex; align-items: center; gap: 10px; }
+.memory-option, .memory-head { justify-content: space-between; }
+.memory-option { padding: 8px 0; border-bottom: 1px solid var(--border-color, #dbe3ef); }
+.memory-panel small { display: block; color: var(--text-secondary); font-size: 12px; line-height: 1.55; margin-top: 3px; }
+.memory-head { margin: 17px 0 12px; }
+.memory-head h4 { margin: 0; font-size: 16px; }
+.memory-head span { color: var(--text-secondary); font-size: 13px; }
+.memory-panel button:not(.toggle-switch) { border: 0; cursor: pointer; color: var(--text-secondary); font: inherit; font-size: 13px; background: transparent; padding: 4px 6px; border-radius: 6px; }
+.memory-panel button:not(.toggle-switch):hover { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.memory-panel [role=alert] { color: #d45151; }
+.memory-panel button:disabled { opacity: .48; cursor: default; }
+.memory-panel input, .memory-panel textarea { width: 100%; padding: 9px 11px; border: 1px solid var(--border-color); border-radius: 9px; background: var(--surface-0); color: inherit; font: inherit; resize: vertical; }
+.memory-list { overflow: auto; max-height: min(45dvh, 428px); margin-bottom: 10px; scrollbar-gutter: stable; }
+.memory-panel article { border-bottom: 1px solid var(--border-color); }
+.memory-line, .memory-preview, .memory-actions, .memory-pages { display: flex; gap: 8px; align-items: center; }
+.memory-panel button.memory-preview { min-width: 0; flex: 1; text-align: left; color: var(--text-primary); font-size: 14px; padding: 10px 4px; }
+.memory-summary { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.memory-preview[data-active=false] .memory-summary { opacity: .5; text-decoration: line-through; }
+.memory-help { cursor: help; color: var(--text-secondary); border: 1px solid currentColor; border-radius: 50%; display: inline-block; width: 14px; text-align: center; line-height: 12px; font-size: 11px; }
+.memory-panel svg { display: block; }
+.memory-panel textarea[aria-label="个人指令"] { margin-top: 8px; font-family: monospace; }
+.disclosure { font-size: 18px; color: var(--text-secondary); width: 12px; flex-shrink: 0; }
+.memory-head input { width: min(45%,260px); margin-left: auto; padding: 7px 10px; font-size: 13px; }
+.memory-detail { margin: 0 8px 12px 24px; overflow-wrap: anywhere; }
+.memory-panel p { margin-block: 7px; white-space: pre-wrap; line-height: 1.65; overflow-wrap: anywhere; }
+.memory-editor { padding: 8px 0; }
+.memory-editor textarea { max-height: 30dvh; line-height: 1.6; }
+.memory-actions { gap: 2px; justify-content: flex-end; flex-wrap: wrap; }
+.memory-actions small { margin-right: auto; }
+.memory-pages { justify-content: center; margin-bottom: 6px; font-size: 12px; color: var(--text-secondary); }
+.memory-panel button:not(.toggle-switch):focus-visible { outline: 2px solid var(--accent); }
+@media(max-width:580px) {
+  .memory-panel { padding: 4px 14px 16px; }
+  .memory-option .toggle-switch { flex-shrink: 0; }
+  .memory-head { flex-wrap: wrap; }
+  .memory-head input { width: 100%; order: 3; }
+  .memory-line { flex-wrap: wrap; gap: 0; }
+  .memory-actions { margin-left: auto; }
+  .memory-panel button.memory-preview { font-size: 13px; gap: 4px; }
+  .memory-panel button:not(.toggle-switch) { padding-inline: 3px; }
+  .memory-detail { margin-left: 8px; }
+}

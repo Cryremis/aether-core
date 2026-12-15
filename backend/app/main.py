@@ -2,6 +2,7 @@
 import faulthandler
 
 from app.api.routes.auth import router as auth_router
+from app.api.routes.memory import router as memory_router
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -84,6 +85,7 @@ async def session_identity_conflict(_request: Request, exc: SessionIdentityConfl
 app.include_router(health_router)
 app.include_router(lifecycle_router)
 app.include_router(auth_router)
+app.include_router(memory_router)
 app.include_router(admin_audit_router)
 app.include_router(admin_ips_router)
 app.include_router(admin_conversations_router)

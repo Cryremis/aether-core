@@ -16,6 +16,14 @@ class CrossChatStore:
         clauses = [
             "owner_user_id IS ?", "platform_id IS ?", "external_user_id IS ?", "external_org_id IS ?",
             "conversation_id != ?", "visibility = 'normal'", "deleted_at IS NULL", "archived_at IS NULL",
+            "NOT EXISTS(SELECT 1 FROM private_sessions p WHERE p.session_id=conversations.session_id)",
+            "json_valid(metadata_json)",
+            "json_type(metadata_json) = 'object'",
+            *(f"coalesce(json_extract(metadata_json,'$.{field}'),0) IN (0,'')"
+              for field in ("temporary", "subagent", "group_id", "is_group", "im_group_id", "groupId")),
+            "coalesce(json_extract(metadata_json,'$.chat_type'),'') NOT IN ('group','channel')",
+            "coalesce(json_extract(metadata_json,'$.conversation_mode'),'') != 'group_member'",
+            "(lower(host_name) NOT LIKE '%welink%' OR json_extract(metadata_json,'$.chat_type')='private')",
         ]
         params = [source[key] for key in ("owner_user_id", "platform_id", "external_user_id", "external_org_id", "conversation_id")]
         if query:
@@ -26,7 +34,7 @@ class CrossChatStore:
             params.extend(before)
         with store_service._connect() as conn:
             rows = conn.execute(
-                f"""SELECT conversation_id, session_id, title, updated_at FROM conversations
+                f"""SELECT * FROM conversations
                     WHERE {' AND '.join(clauses)}
                     ORDER BY updated_at DESC, conversation_id DESC LIMIT ?""", (*params, limit),
             )

@@ -21,6 +21,13 @@ class HostRegistry:
         if not external_user_id:
             raise ValueError("context.user.id 或 context.user.account_id 不能为空")
         external_user_name = request.context.user.get("name", "Host User")
+        metadata = {"external_user_name": external_user_name}
+        # WeLink 首次绑定明确提供群标识，交互续跑可能省略，不能据此把群误判为私聊。
+        if "welink" in request.host_name.lower() and "im_group_id" in request.context.extras:
+            if request.context.extras["im_group_id"]:
+                metadata["is_group"] = True
+            else:
+                metadata["chat_type"] = "private"
         if request.tool_refresh_revision is not None and (
             not request.session_id or not request.conversation_id or "tools" not in request.model_fields_set
         ):
@@ -84,7 +91,7 @@ class HostRegistry:
                 external_org_id=request.external_org_id,
                 conversation_key=request.conversation_key,
                 visibility=request.visibility,
-                metadata={"external_user_name": external_user_name},
+                metadata=metadata,
             )
             platform_baseline_service.materialize_to_session(str(platform["platform_key"]), session)
         else:
@@ -101,7 +108,7 @@ class HostRegistry:
             # bind 复用时补写,确保管理界面能显示用户名而非 fallback 到 external_user_id
             store_service.backfill_conversation_metadata(
                 conversation["session_id"],
-                {"external_user_name": external_user_name},
+                metadata,
             )
 
         replace_all_tools = request.tool_update_mode == "replace_all" or (

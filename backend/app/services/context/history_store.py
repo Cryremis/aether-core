@@ -15,6 +15,9 @@ from app.services.store import store_service
 from app.core.config import settings
 
 
+PRIVATE_READ_TOOLS = frozenset({"read_history", "search_history", "manage_memory", "chat_list", "chat_read"})
+
+
 def message_digest(message: dict) -> str:
     """与 capture 写入 context_records 的规范 JSON 保持一致。"""
     encoded = json.dumps(message, ensure_ascii=False, sort_keys=True)
@@ -67,6 +70,14 @@ class HistoryStore:
                 digest TEXT NOT NULL, status TEXT NOT NULL, payload TEXT,
                 PRIMARY KEY(session_id, run_id, call_id)
             );
+            CREATE TABLE IF NOT EXISTS history_receipt_versions (
+                session_id TEXT PRIMARY KEY, version INTEGER NOT NULL
+            );
+            CREATE TRIGGER IF NOT EXISTS history_receipt_changed AFTER UPDATE OF status,payload ON context_tool_executions
+            BEGIN
+                INSERT INTO history_receipt_versions VALUES(NEW.session_id,1)
+                ON CONFLICT(session_id) DO UPDATE SET version=version+1;
+            END;
             CREATE TABLE IF NOT EXISTS context_attempts (
                 session_id TEXT NOT NULL, attempt_id TEXT NOT NULL,
                 manifest TEXT NOT NULL, response TEXT NOT NULL DEFAULT '{}',
@@ -246,6 +257,8 @@ class HistoryStore:
                 if key in seen:
                     continue
                 message = self._decode(row["payload"])
+                if message.get("role") == "tool" and message.get("tool_name") in PRIVATE_READ_TOOLS:
+                    continue
                 if (message.get("compression_meta") or {}).get("truncated") or message.get("projection_only"):
                     continue
                 latest.setdefault(key, str(row["digest"]))
@@ -319,6 +332,7 @@ class HistoryStore:
             conn.execute("DELETE FROM context_records WHERE session_id=?", (session_id,))
             conn.execute("DELETE FROM context_snapshots WHERE session_id=?", (session_id,))
             conn.execute("DELETE FROM context_tool_executions WHERE session_id=?", (session_id,))
+            conn.execute("DELETE FROM history_receipt_versions WHERE session_id=?", (session_id,))
             conn.execute("DELETE FROM context_attempts WHERE session_id=?", (session_id,))
             conn.execute("DELETE FROM context_prefix_checkpoints WHERE session_id=?", (session_id,))
             for table in ("audit_transcript_sources", "audit_transcript_heads", "audit_transcript_items", "audit_attempt_versions"):

@@ -312,6 +312,38 @@ class StoreService:
                     updated_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS history_handles (
+                    handle TEXT PRIMARY KEY, expires REAL NOT NULL, payload TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_history_expiry ON history_handles(expires);
+                CREATE TABLE IF NOT EXISTS personal_preferences (
+                    subject TEXT PRIMARY KEY, use_memory INTEGER NOT NULL DEFAULT 1,
+                    auto_learn INTEGER NOT NULL DEFAULT 1, search_history INTEGER NOT NULL DEFAULT 1,
+                    generation INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS personal_memories (
+                    id TEXT PRIMARY KEY, subject TEXT NOT NULL, body TEXT NOT NULL,
+                    state TEXT NOT NULL, origin TEXT NOT NULL, source TEXT, source_id TEXT,
+                    fingerprint TEXT NOT NULL, updated_at TEXT NOT NULL,
+                    UNIQUE(subject, fingerprint)
+                );
+                CREATE TABLE IF NOT EXISTS personal_instructions (
+                    subject TEXT PRIMARY KEY, body TEXT NOT NULL
+                );
+                UPDATE personal_memories SET state='paused' WHERE state='pending';
+                CREATE INDEX IF NOT EXISTS idx_personal_memory ON personal_memories(subject, updated_at);
+                CREATE INDEX IF NOT EXISTS idx_memory_source ON personal_memories(source, source_id);
+                CREATE TABLE IF NOT EXISTS forgotten_memories (
+                    subject TEXT NOT NULL, fingerprint TEXT NOT NULL, PRIMARY KEY(subject, fingerprint)
+                );
+                CREATE TABLE IF NOT EXISTS forgotten_memory_sources (
+                    subject TEXT NOT NULL, session_id TEXT NOT NULL, message_id TEXT NOT NULL,
+                    PRIMARY KEY(subject, session_id, message_id)
+                );
+                CREATE TABLE IF NOT EXISTS private_sessions (
+                    session_id TEXT PRIMARY KEY, subject TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS conversations (
                     conversation_id TEXT PRIMARY KEY,
                     session_id TEXT NOT NULL UNIQUE,

@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from app.services import personal_memory
 from app.services.session_service import session_service
 from app.services.session_types import AgentSession
 from app.services.store import store_service
@@ -80,6 +81,11 @@ class TimelineService:
         session_service.persist(new_session)
         self._clone_metadata_state(source_session, new_session)
 
+        # Inherit private mode before publishing the new conversation to peer searches.
+        with store_service._connect() as db:
+            db.execute("""INSERT OR IGNORE INTO private_sessions(session_id,subject)
+                SELECT ?,subject FROM private_sessions WHERE session_id=?""",
+                (new_session.session_id, source_session.session_id))
         conversation = store_service.create_conversation(
             session_id=new_session.session_id,
             title=source_conversation.get("title") or "新对话",
@@ -149,6 +155,8 @@ class TimelineService:
             action = "edit"
 
         before_count = len(session.messages)
+        first_changed = anchor_index if edited_content is not None else anchor_index + 1
+        changed_ids = [m["message_id"] for m in session.messages[first_changed:] if m.get("message_id")]
         session.messages = copy.deepcopy(session.messages[: anchor_index + 1])
         allowed_message_ids = {
             str(message.get("message_id") or "")
@@ -188,6 +196,7 @@ class TimelineService:
             },
         )
         session_service.persist(session)
+        personal_memory.revoke_sources(session.session_id, changed_ids)
         store_service.touch_conversation(session.session_id, message_count=len(session.messages))
 
         return TimelineRerunResult(

@@ -1588,6 +1588,7 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
         return;
       }
 
+      if (payload.tool_name === "suggest_memory" && ["tool_started", "tool_finished"].includes(eventType)) return;
       if (eventType === "tool_started") {
         notifyHost("aethercore:tool-status", {
           session_id: effectiveSessionId,
@@ -2548,6 +2549,7 @@ const handleEditUserMessage = async (messageId: string, editedContent: string) =
       />
 
       <PersonalSettingsDialog
+        sessionId={mainSessionId || undefined}
         open={showPersonalSettingsDialog}
         onClose={() => setShowPersonalSettingsDialog(false)}
         onLogout={onLogout}

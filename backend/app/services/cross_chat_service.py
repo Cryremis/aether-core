@@ -6,6 +6,7 @@ import json
 import logging
 import uuid
 
+from app.services import personal_memory
 from app.services.context.message_adapter import context_message_adapter
 from app.services.cross_chat_store import cross_chat_store, timestamp
 from app.services.durable_io import durable_io, finish_on_cancel
@@ -48,6 +49,7 @@ class CrossChatService:
     def _peer(self, source: dict, conversation_id: str) -> dict:
         target = store_service.get_conversation(conversation_id)
         if (not self._eligible(source) or not self._eligible(target)
+                or not self._readable(source) or not self._readable(target)
                 or target["conversation_id"] == source["conversation_id"]
                 or any(source.get(key) != target.get(key) for key in IDENTITY_FIELDS)):
             raise CrossChatDenied("目标会话不存在或不可访问。")
@@ -58,14 +60,34 @@ class CrossChatService:
         run = store_service.get_active_agent_run_for_session(target["session_id"])
         return {"run_id": run["run_id"], "status": run["status"]} if run else {"status": "idle"}
 
-    def _list(self, session, args: dict) -> dict:
+    def _read_source(self, session):
         source = self._source(session)
+        try:
+            _, subject = personal_memory.current(session)
+            if not personal_memory.preferences(subject)["search_history"]:
+                raise CrossChatDenied("已关闭跨会话查找。")
+        except personal_memory.Unavailable:
+            raise CrossChatDenied("当前会话不可跨会话查找。") from None
+        return source
+
+    @staticmethod
+    def _readable(row):
+        try:
+            personal_memory.subject_for(row)
+            return not personal_memory.private(row["session_id"])
+        except personal_memory.Unavailable:
+            return False
+
+    def _list(self, session, args: dict) -> dict:
+        source = self._read_source(session)
         cursor = args.get("cursor")
         before = (cursor["updated_at"], cursor["conversation_id"]) if cursor else None
         limit = args.get("limit", 10)
         rows = cross_chat_store.list_peers(source, args.get("query", "").strip(), before, limit + 1)
         items = []
         for row in rows[:limit]:
+            if not self._readable(row):
+                continue
             items.append({key: row[key] for key in ("conversation_id", "title", "updated_at")}
                          | {"active_run": self._run_summary(row)})
         return {
@@ -89,7 +111,7 @@ class CrossChatService:
     def _read(self, session, args: dict) -> dict:
         from app.services.audit_transcript_service import audit_transcript_service
 
-        target = self._peer(self._source(session), args["conversation_id"])
+        target = self._peer(self._read_source(session), args["conversation_id"])
         fragment = args.get("fragment")
         before = fragment["position"] + 1 if fragment else args.get("before")
         limit = 1 if fragment else args.get("limit", 6)
@@ -101,7 +123,10 @@ class CrossChatService:
             page = {"transcript": [], "transcript_page": {"start": 0}}
         start = page["transcript_page"]["start"]
         items = []
+        forgotten = personal_memory.forgotten_sources(personal_memory.subject_for(target))
         for position, item in enumerate(page["transcript"], start):
+            if (target["session_id"], item.get("id")) in forgotten:
+                continue
             if fragment and (position != fragment["position"] or item.get("id") != fragment["message_id"]):
                 raise CrossChatDenied("消息位置已变化，请重新读取会话。")
             body = self._visible_text(item)
@@ -385,6 +410,7 @@ class CrossChatService:
             if not cross_chat_store.transition(delivery_id, "queued", "dispatching"):
                 continue
             message = context_message_adapter.make_user_message(self._delivery_text(delivery, source), turn_index=turn_index)
+            message["input_origin"] = "cross_chat"
             message["message_id"] = f"msg_{delivery_id}"
             session.messages.append(message)
             session.transcript = transcript_service.append_item(

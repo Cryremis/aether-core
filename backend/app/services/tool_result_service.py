@@ -148,6 +148,9 @@ class ToolResultRenderer:
         reference = result.result_ref
         if result.error is not None:
             text = "\n".join(self._render_error(result.error))
+        elif result.kind in {"search_history", "read_history", "suggest_memory", "manage_memory", "copy_workspace_file"}:
+            from app.services.history_format import render_history
+            return render_history(result)
         elif result.kind == "host_tool.completed":
             # Host paged text is already a presentation contract. Generic scalar
             # clipping used to erase its middle/tail AND advance the source cursor.
