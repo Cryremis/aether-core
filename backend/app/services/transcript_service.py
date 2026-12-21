@@ -71,6 +71,12 @@ class TranscriptService:
             raise LookupError("stale history range")
         return rows
 
+    def prompt_id(self, session, index: int, revision: int) -> str:
+        row = self._checked_end(session, index + 1, revision)[index]
+        if row["role"] != "user" or not row.get("id"):
+            raise LookupError("invalid prompt")
+        return row["id"]
+
     def prompt_index(self, session, *, end: int, revision: int, previews: bool = False):
         rows = self._checked_end(session, end, revision)
         # 首次只传行号。悬停时再取附近一小组预览，不传工具回执和隐藏的模型输入。

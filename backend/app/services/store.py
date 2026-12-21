@@ -96,6 +96,20 @@ class StoreService:
             holder.close()
             del self._connections.holder
 
+    def prompt_bookmark_ids(self, session_id: str) -> set[str]:
+        with self._connect() as conn:
+            return {row[0] for row in conn.execute(
+                "SELECT message_id FROM prompt_bookmarks WHERE session_id=?", (session_id,)
+            )}
+
+    def set_prompt_bookmark(self, session_id: str, message_id: str, enabled: bool) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO prompt_bookmarks(session_id,message_id) VALUES (?,?) ON CONFLICT DO NOTHING"
+                if enabled else "DELETE FROM prompt_bookmarks WHERE session_id=? AND message_id=?",
+                (session_id, message_id),
+            )
+
     @contextmanager
     def _connect(self, *, independent: bool = False) -> Iterator[sqlite3.Connection]:
         with (nullcontext() if independent else self._lock):
@@ -366,6 +380,12 @@ class StoreService:
                     deleted_at TEXT,
                     revision INTEGER NOT NULL DEFAULT 0,
                     last_run_id TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS prompt_bookmarks (
+                    session_id TEXT NOT NULL REFERENCES conversations(session_id) ON DELETE CASCADE,
+                    message_id TEXT NOT NULL,
+                    PRIMARY KEY(session_id, message_id)
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_conversations_owner

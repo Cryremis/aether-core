@@ -1324,42 +1324,94 @@ export function ChatTimeline(props: ChatTimelineProps) {
   const start = virtualizer.range?.startIndex ?? 0;
   const end = virtualizer.range?.endIndex ?? -1;
   const [target, setTarget] = useState<PromptMark | null>(null);
-  const [highlight, setHighlight] = useState("");
+  const [highlight, setHighlight] = useState<{ id: string } | null>(null);
   useEffect(() => {
-    if (!loading && offset && initialized.current && end >= 0) {
+    if (target) {
+      setRange({ start: Math.max(0, target.index - 12), end: target.index + 15 });
+    } else if (!loading && offset && initialized.current && end >= 0) {
       setRange({ start: Math.max(0, start - 6), end: end + 7 });
     }
-  }, [start, end, loading, offset, setRange]);
+  }, [start, end, loading, offset, setRange, target]);
+  const scrollTop = virtualizer.scrollOffset ?? 0;
+  const atBottom = scrollTop + viewportHeight >= virtualizer.getTotalSize() - 3;
+  const topRow = visibleItems.find(row => row.end > scrollTop + 16)?.index ?? start;
+  const visiblePrompts = visibleItems.filter(row => row.end > scrollTop &&
+    row.start < scrollTop + viewportHeight && history.at(row.index)?.role === "user").map(row => row.index);
+  const flash = (id: string) => {
+    setHighlight({ id });
+    // Repeat clicks on the same bubble should restart its pulse.
+    scrollElement?.querySelector(".is-located .user-bubble")?.getAnimations?.()
+      .filter(animation => animation instanceof CSSAnimation && animation.animationName === "prompt-locate")
+      .forEach(animation => { animation.currentTime = 0; });
+  };
   const jump = (mark: PromptMark) => {
-    const smooth = Math.abs(mark.index - start) <= 8 && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    setTarget(mark);
-    virtualizer.scrollToIndex(mark.index, { align: "start", behavior: smooth ? "smooth" : "auto" });
+    const item = history.at(mark.index);
+    if (item && visiblePrompts.includes(mark.index)) {
+      setTarget(null);
+      flash(item.id);
+      return;
+    }
+    setHighlight(null);
+    setTarget({ ...mark });
   };
   const located = target && history.at(target.index);
   const ready = located?.role === "user" ? located.id : null;
-  const scrollTop = virtualizer.scrollOffset ?? 0;
-  const atBottom = scrollTop + viewportHeight >= virtualizer.getTotalSize() - 3;
-  // A jump leaves 16px of breathing room. Ignore the preceding row's trailing margin.
-  const topRow = visibleItems.find(row => row.end > scrollTop + 16)?.index ?? start;
   useEffect(() => {
     if (!target || !scrollElement) return;
-    const timer = ready ? window.setTimeout(() => {
-      virtualizer.scrollToIndex(target.index, { align: "start" });
-      setHighlight(ready);
-      setTarget(null);
-    }, 280) : undefined;
     const cancel = () => setTarget(null);
-    scrollElement.addEventListener("wheel", cancel, { passive: true });
-    scrollElement.addEventListener("touchstart", cancel, { passive: true });
+    const interrupt = (e: Event) => { if (!e.defaultPrevented) cancel(); };
+    scrollElement.addEventListener("wheel", interrupt, { passive: true });
+    scrollElement.addEventListener("touchstart", interrupt, { passive: true });
+    scrollElement.addEventListener("pointerdown", interrupt);
     return () => {
-      clearTimeout(timer);
-      scrollElement.removeEventListener("wheel", cancel);
-      scrollElement.removeEventListener("touchstart", cancel);
+      scrollElement.removeEventListener("wheel", interrupt);
+      scrollElement.removeEventListener("touchstart", interrupt);
+      scrollElement.removeEventListener("pointerdown", interrupt);
+    };
+  }, [target, scrollElement]);
+  useLayoutEffect(() => {
+    if (!target || !ready || !scrollElement) return;
+    const from = scrollElement.scrollTop;
+    const destination = () => virtualizer.getOffsetForIndex(target.index, "start")?.[0] ?? from;
+    const distance = destination() - from;
+    const height = scrollElement.clientHeight;
+    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const duration = reduce ? 0 : Math.min(620, 230 + Math.sqrt(Math.abs(distance)) * 6);
+    const far = Math.abs(distance) > height * 3;
+    const list = scrollElement.querySelector<HTMLElement>(".chat-virtual-list");
+    const began = performance.now();
+    let frame = 0;
+    let settled = 0;
+    const move = (now: number) => {
+      const t = duration ? Math.min(1, Math.max(0, now - began) / duration) : 1;
+      const to = destination();
+      // Skip unmounted pages at the midpoint of a long move, while the list is faded out.
+      if (far && t < 1) {
+        const span = Math.sign(distance) * height * .62;
+        if (list) list.style.opacity = String(Math.min(1, Math.abs(2 * t - 1) * 1.6));
+        scrollElement.scrollTop = t < .5 ? from + span * (2*t) ** 3 : to - span * (2 - 2*t) ** 3;
+      } else {
+        if (list) list.style.opacity = "";
+        scrollElement.scrollTop = from + (to - from) * (t * t * (3 - 2 * t));
+      }
+      if (t === 1 && (Math.abs(scrollElement.scrollTop - to) < 2 || now - began > duration + 200)) {
+        if (++settled >= 3) {
+          setHighlight({ id: ready });
+          setTarget(null);
+          return;
+        }
+      }
+      frame = requestAnimationFrame(move);
+    };
+    frame = requestAnimationFrame(move);
+    return () => {
+      cancelAnimationFrame(frame);
+      if (list) list.style.opacity = "";
     };
   }, [target, ready, scrollElement, virtualizer]);
   useEffect(() => {
     if (!highlight) return;
-    const timer = window.setTimeout(() => setHighlight(""), 1100);
+    const timer = window.setTimeout(() => setHighlight(null), 1100);
     return () => clearTimeout(timer);
   }, [highlight]);
 
@@ -1372,7 +1424,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
 
   return (
     <>
-    {virtual && !loading && <PromptRail sessionId={sessionId} revision={historyPage?.revision ?? 0} offset={offset} marks={history.prompts} current={atBottom ? count - 1 : topRow} height={viewportHeight} jump={jump} />}
+    {virtual && !loading && <PromptRail key={`${sessionId}:${historyPage?.revision ?? 0}`} sessionId={sessionId} revision={historyPage?.revision ?? 0} offset={offset} marks={history.prompts} visible={visiblePrompts} current={atBottom ? count - 1 : topRow} height={viewportHeight} jump={jump} />}
     {history.error && <div className="prompt-history-error" role="alert">{history.error} <button onClick={history.retry}>重试</button></div>}
     <div ref={contentRef} className={virtual ? "chat-container chat-container--virtual" : "chat-container"}>
       {loading ? (
@@ -1396,7 +1448,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
           {visibleItems.map(row => {
             const item = history.at(row.index);
             return <div key={row.key} ref={item ? virtualizer.measureElement : undefined} data-index={row.index}
-              className={`chat-virtual-list__row${highlight && item?.id === highlight ? " is-located" : ""}`}
+              className={`chat-virtual-list__row${highlight && item?.id === highlight.id ? " is-located" : ""}`}
               style={{ transform: `translateY(${row.start}px)` }}>
               {item ? renderRow(item) : <div className="prompt-history-placeholder" aria-label="正在加载历史消息" />}
             </div>;

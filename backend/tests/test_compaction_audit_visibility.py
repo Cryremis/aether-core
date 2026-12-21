@@ -47,6 +47,19 @@ def headers():
     return {"Authorization": f"Bearer {token}"}
 
 
+def test_prompt_bookmarks(tmp_path):
+    session, _, _ = setup_session(tmp_path)
+    path = f"/api/v1/agent/sessions/{session.session_id}/bookmarks"
+    client = TestClient(app)
+    auth = headers()
+    assert client.get(path).status_code == 401
+    for index, revision, status in [(1, 0, 409), (2, 1, 409), (2, 0, 200), (2, 0, 200)]:
+        assert client.put(f"{path}?index={index}&revision={revision}&enabled=true", headers=auth).status_code == status
+    assert client.get(path, headers=auth).json()["data"] == [2]
+    assert client.put(f"{path}?index=2&revision=0&enabled=false", headers=auth).status_code == 200
+    assert client.get(path, headers=auth).json()["data"] == []
+
+
 def test_workbench_pages_visible_history_and_large_tool_output(tmp_path):
     session, _, _ = setup_session(tmp_path)
     output = "日志" * 40_000

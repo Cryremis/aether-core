@@ -197,7 +197,14 @@
   left: 0;
   width: 32px;
   display: grid;
-  grid-auto-rows: 11px;
+}
+.prompt-rail__ticks {
+  display: grid;
+  align-items: center;
+  pointer-events: none;
+}
+.prompt-rail__track {
+  overflow: hidden;
   align-items: center;
   touch-action: none;
   cursor: pointer;
@@ -230,12 +237,38 @@
   border: 1px solid var(--line-soft);
   border-radius: var(--radius-md);
   padding: 11px 13px;
-  pointer-events: none;
   font-size: 13px;
   line-height: 1.65;
   transition: top 90ms ease-out;
   animation: prompt-enter 140ms ease-out;
 }
+.prompt-rail__track b {
+  position: absolute;
+  right: 0;
+  width: 4px;
+  height: 4px;
+  transform: translateY(-50%);
+  border-radius: 50%;
+  background: var(--accent, #68aaff);
+  pointer-events: none;
+}
+.prompt-rail__preview::before { content: ""; position: absolute; inset: 0 100% 0 -10px; }
+.prompt-rail__preview button {
+  align-self: center;
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.prompt-rail__preview button:hover { background: var(--line-soft); color: var(--text-primary); }
+.prompt-rail__preview button[aria-pressed=true] { color: var(--accent, #68aaff); }
 .prompt-rail__preview span { text-wrap: pretty; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; overflow-wrap: anywhere; }
 .prompt-rail__preview small { color: var(--text-secondary); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .prompt-history-placeholder { height: 100px; background: linear-gradient(var(--surface-2),var(--surface-2)) left 24px / 54% 12px no-repeat; }

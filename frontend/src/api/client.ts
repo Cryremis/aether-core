@@ -1501,6 +1501,18 @@ export async function readTranscriptRange<T extends keyof TranscriptRanges>(
   return (await response.json()).data;
 }
 
+export async function readPromptBookmarks(sessionId: string, signal: AbortSignal): Promise<number[]> {
+  const response = await apiFetch(`/agent/sessions/${encodeURIComponent(sessionId)}/bookmarks`, { signal });
+  if (!response.ok) throw new Error("书签加载失败");
+  return (await response.json()).data;
+}
+
+export async function setPromptBookmark(sessionId: string, index: number, revision: number, enabled: boolean) {
+  const query = new URLSearchParams({ index: String(index), revision: String(revision), enabled: String(enabled) });
+  const response = await apiFetch(`/agent/sessions/${encodeURIComponent(sessionId)}/bookmarks?${query}`, { method: "PUT" });
+  if (!response.ok) throw new Error(await readErrorMessage(response, "书签保存失败"));
+}
+
 export async function getNoticeText(sessionId: string, eventId: string, audit: boolean): Promise<string> {
   const response = await apiFetch(`/${audit ? "admin/conversations" : "agent/sessions"}/${encodeURIComponent(sessionId)}/notices/${encodeURIComponent(eventId)}`);
   if (!response.ok) throw new Error(String(response.status));

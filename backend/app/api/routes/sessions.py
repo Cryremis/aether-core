@@ -188,6 +188,28 @@ def get_session_transcript(session_id: str, auth: AuthContext = Depends(get_auth
     return ApiResponse(message="聊天历史", data=page)
 
 
+@router.get("/{session_id}/bookmarks")
+def get_bookmarks(session_id: str, auth: AuthContext = Depends(get_auth_context)) -> ApiResponse:
+    _authorized_conversation(session_id, auth)
+    saved = store_service.prompt_bookmark_ids(session_id)
+    rows = transcript_service.current_transcript(session_service.get_or_create(session_id)) if saved else []
+    return ApiResponse(message="书签", data=[i for i, row in enumerate(rows)
+                                           if row["role"] == "user" and row["id"] in saved])
+
+
+@router.put("/{session_id}/bookmarks")
+def set_bookmark(session_id: str, enabled: bool, index: int = Query(ge=0), revision: int = Query(ge=0),
+                 auth: AuthContext = Depends(get_auth_context)) -> ApiResponse:
+    _authorized_conversation(session_id, auth)
+    session = session_service.get_or_create(session_id)
+    try:
+        message_id = transcript_service.prompt_id(session, index, revision)
+    except LookupError as exc:
+        raise HTTPException(status_code=409, detail="请刷新会话后重试") from exc
+    store_service.set_prompt_bookmark(session_id, message_id, enabled)
+    return ApiResponse(message="书签已更新", data=enabled)
+
+
 @router.get("/{session_id}/transcript/prompts")
 def get_prompt_index(session_id: str, end: int = Query(ge=1), revision: int = Query(ge=0),
                      previews: bool = False,
