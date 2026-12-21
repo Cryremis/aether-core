@@ -82,6 +82,7 @@ def test_host_tool_timeout_is_engine_reserved_and_not_forwarded(monkeypatch):
         return ToolExecutionResult.success("host_tool.completed", "宿主工具执行完成")
 
     monkeypatch.setattr(tool_service, "_invoke_host_tool", fake_invoke_host_tool)
+    monkeypatch.setattr("app.services.tool_service.tool_catalog_service.snapshot", lambda session: _host_snapshot())
     session = AgentSession(session_id="sess_host_timeout_strip")
 
     result = asyncio.run(

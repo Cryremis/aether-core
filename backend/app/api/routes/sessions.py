@@ -136,27 +136,25 @@ def list_sessions(auth: AuthContext = Depends(get_auth_context)) -> ApiResponse:
 
 @router.get("/{session_id}")
 def get_session_summary(session_id: str, auth: AuthContext = Depends(get_auth_context),
-                        transcript_limit: Annotated[int | None, Query(ge=1, le=100)] = None) -> ApiResponse:
+                        transcript_limit: Annotated[int, Query(ge=1, le=100)] = 40) -> ApiResponse:
     conversation, session = _ensure_session_access(session_id, auth)
     cross_chat_inbox_cursor = cross_chat_service.inbox_cursor(conversation)
     # 先取事件游标，再读历史。两次读之间落盘的事件可以重放，消息 ID 去重。
     active_run = agent_run_service.get_active_run_view(session)
-    # 兼容旧客户端，工作台明确选择有界的展示投影。
-    page = transcript_service.workbench_page(session, limit=transcript_limit) if transcript_limit else None
-    transcript = page["transcript"] if page is not None else transcript_service.build_session_transcript(session)
+    page = transcript_service.workbench_page(session, limit=transcript_limit)
     summary = SessionSummary(
         session_id=session.session_id,
         workspace_id=session.workspace_id,
         conversation_id=session.conversation_id,
         title=conversation.get("title") or "新对话",
         host_name=session.host_name,
-        message_count=page["transcript_page"]["total"] if page is not None else len(transcript),
+        message_count=page["transcript_page"]["total"],
         allow_network=session.allow_network,
         created_at=datetime.fromisoformat(conversation["created_at"]) if conversation.get("created_at") else datetime.now(timezone.utc),
         skills=skill_service.list_for_session(session),
         files=file_service.list_sidebar_files(session),
-        messages=[] if page is not None else transcript_service.visible_session_messages(session),
-        transcript=transcript,
+        transcript=page["transcript"],
+        transcript_page=page["transcript_page"],
         context_state=session.context_state,
         runtime=store_service.get_workspace_runtime(session.workspace_id) if session.workspace_id else None,
         workboard=runtime_state_service.get_workboard(session),
@@ -170,9 +168,6 @@ def get_session_summary(session_id: str, auth: AuthContext = Depends(get_auth_co
         subagents=subagent_service.list_subagents(session),
     )
     data = summary.model_dump(mode="json")
-    if page is not None:
-        data.pop("messages")
-        data["transcript_page"] = page["transcript_page"]
     return ApiResponse(message="会话摘要", data=data)
 
 
@@ -189,6 +184,17 @@ def get_session_transcript(session_id: str, auth: AuthContext = Depends(get_auth
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="历史游标无效") from exc
     return ApiResponse(message="聊天历史", data=page)
+
+
+@router.get("/{session_id}/notices/{event_id}")
+def get_notice_text(session_id: str, event_id: str, auth: AuthContext = Depends(get_auth_context)) -> ApiResponse:
+    _authorized_conversation(session_id, auth)
+    session = session_service.get_or_create(session_id)
+    active = agent_run_service.get_active_run_view(session) or {}
+    text = transcript_service.notice_text(session, event_id, active.get("assistant"))
+    if text is None:
+        raise HTTPException(status_code=404, detail="通知正文不可用")
+    return ApiResponse(message="通知正文", data={"text": text})
 
 
 @router.get("/{session_id}/transcript/{message_id}/tools/{block_id}")

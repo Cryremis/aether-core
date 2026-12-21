@@ -4,7 +4,6 @@ import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
 
 from app.api.deps import AuthContext, can_access_embedded_conversation, get_auth_context
 from app.core.model_errors import public_run_error
@@ -32,6 +31,9 @@ def _sse(event: AgentEvent) -> str:
         event = event.model_copy(update={"payload": {
             "message": public_run_error(), "error_id": event.run_id, "error_code": event.payload.get("error_code"),
         }})
+    from app.runtime.timeline import operations
+    if changes := operations(event):
+        event = event.model_copy(update={"payload": {**event.payload, "timeline": changes}})
     lines = [f"event: {event.type}"]
     if event.seq is not None:
         lines.append(f"id: {event.seq}")
@@ -161,26 +163,13 @@ def inference_telemetry(session_id: str, limit: int = Query(250, ge=1, le=500),
                         before: int | None = Query(None, ge=1),
                         include_summary: bool = False,
                         auth: AuthContext = Depends(get_auth_context)) -> ApiResponse:
-    session = _ensure_session_access(session_id, auth)
+    _ensure_session_access(session_id, auth)
     from app.services.context.history_store import history_store
     data = history_store.inference_attempts(session_id, limit=limit, before=before)
-    data["cache_friendly_prompt_mode"] = session.uses_cache_friendly_prompt()
     if include_summary:
-        data["cohorts"] = history_store.inference_summary(session_id)
+        data["totals"] = history_store.inference_summary(session_id)
     return ApiResponse(data=data)
 
-
-class InferenceModeRequest(BaseModel):
-    cache_friendly_prompt_mode: bool | None
-
-
-@router.put("/{session_id}/inference/mode")
-async def update_inference_mode(session_id: str, update: InferenceModeRequest,
-                                auth: AuthContext = Depends(get_auth_context)) -> ApiResponse:
-    session = await asyncio.to_thread(_ensure_session_access, session_id, auth)
-    session.cache_friendly_prompt_mode = update.cache_friendly_prompt_mode
-    await session_service.persist_async(session)
-    return ApiResponse(data={"cache_friendly_prompt_mode": session.uses_cache_friendly_prompt()})
 
 @router.post("/chat")
 async def chat(request: AgentChatRequest, auth: AuthContext = Depends(get_auth_context)) -> StreamingResponse:
@@ -416,13 +405,13 @@ def rerun_session_timeline(
         result = timeline_service.rerun_from_message(
             session=session,
             source_message_id=request.message_id,
-            edited_content=None,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {
         "success": True,
         "rerun_prompt": result.rerun_prompt,
+        **transcript_service.workbench_page(session, limit=40),
         "source_message_id": result.source_message_id,
         "anchor_message_id": result.anchor_message_id,
         "rerun_message_id": result.rerun_message_id,
@@ -439,21 +428,16 @@ def edit_session_timeline(
     _ensure_session_mutable(session_id)
     session = _ensure_session_access(session_id, auth)
     try:
-        result = timeline_service.rerun_from_message(
-            session=session,
-            source_message_id=request.message_id,
-            edited_content=request.content,
-        )
+        start = transcript_service.cursor_index(session, request.before) if request.before else 0
+    except LookupError as exc:
+        raise HTTPException(status_code=409, detail="聊天历史已变化，请重新加载会话") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="分页游标无效") from exc
+    try:
+        timeline_service.edit_message(session=session, source_message_id=request.message_id, content=request.content)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {
-        "success": True,
-        "rerun_prompt": result.rerun_prompt,
-        "source_message_id": result.source_message_id,
-        "anchor_message_id": result.anchor_message_id,
-        "rerun_message_id": result.rerun_message_id,
-        "truncated_count": result.truncated_count,
-    }
+    return {"success": True, "message_id": request.message_id, "transcript_page": transcript_service.page_info(session, start)}
 
 
 @router.get("/{session_id}/runs/{run_id}/events")

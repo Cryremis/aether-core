@@ -63,7 +63,7 @@ def test_paged_list_queries_only_metadata_and_has_stable_global_order(audit, mon
         app.dependency_overrides.pop(require_admin, None)
 
 
-def test_search_dates_and_legacy_list_shape(audit):
+def test_search_dates_and_default_pagination(audit):
     client, headers, admin = audit
     seed_conversations(12, admin.user_id)
     endpoint = "/api/v1/admin/conversations"
@@ -76,7 +76,8 @@ def test_search_dates_and_legacy_list_shape(audit):
     params = {"limit": 10, "time_field": "created_at", "time_from": "2026-01-02T08:00:00+08:00", "time_to": "2026-01-04T08:00:00+08:00", "sort_by": "message_count", "sort_order": "asc"}
     page = client.get(endpoint, params=params, headers=headers).json()["data"]
     assert [r["message_count"] for r in page["items"]] == [1, 2]
-    assert isinstance(client.get(endpoint, headers=headers).json()["data"], list)
+    default = client.get(endpoint, headers=headers).json()["data"]
+    assert default["limit"] == 50 and len(default["items"]) == default["total"] == 12
     assert client.get(endpoint, params={"limit": 10, "offset": 999}, headers=headers).json()["data"]["items"] == []
 
 
@@ -132,7 +133,7 @@ def test_lightweight_detail_does_not_activate_or_scan_workspace(audit, monkeypat
     assert latest.status_code == 200
     data = latest.json()["data"]
     assert data["message_count"] == 205
-    assert data["messages"] == []
+    assert "messages" not in data
     assert data["transcript_page"] == {"total": 205, "start": 175, "end": 205, "has_more": True}
     assert data["transcript"][0]["content"] == "消息 175"
     assert "隐藏的技能内容" not in latest.text

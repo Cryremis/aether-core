@@ -30,7 +30,6 @@ class RuntimeLlmConfig:
     discovered_context_window: int | None = None
     discovered_output_limit: int | None = None
     token_calibration_factor: float = 1.0
-    cache_friendly_prompt_mode: bool = False
 
 
 class LlmConfigService:

@@ -52,7 +52,7 @@ def rebase_context(session, *, current_user_id: str | None = None, reason: str) 
 
     def remember(item):
         key = item.get("message_id")
-        if not key or key == current_user_id or item.get("kind") in {"continuation_notice", "context_budget"}:
+        if not key or key == current_user_id or item.get("kind") in {"continuation_notice", "runtime_snapshot", "context_budget"}:
             return
         if real_user(item) or item.get("kind") == "skill_context":
             preserved[key] = {k: v for k, v in item.items() if k not in {"provider_payload", "reasoning_content", "reasoning"}}
@@ -65,7 +65,7 @@ def rebase_context(session, *, current_user_id: str | None = None, reason: str) 
         if current_user_id and message.get("message_id") == current_user_id:
             current.append(message)
             continue
-        if message.get("role") == "system" and message.get("kind") not in {"continuation_notice", "context_budget"} \
+        if message.get("role") == "system" and message.get("kind") not in {"continuation_notice", "runtime_snapshot", "context_budget"} \
                 and not message.get("is_boundary_marker") and not message.get("ephemeral"):
             rules.append(message)
             continue
@@ -87,7 +87,7 @@ def rebase_context(session, *, current_user_id: str | None = None, reason: str) 
                 if message.get("is_compact_summary") and message.get("content"):
                     records.append({**_record(message), "role": "prior_checkpoint"})
                 continue
-        if message.get("kind") in {"continuation_notice", "context_budget"} or message.get("projection_only"):
+        if message.get("kind") in {"continuation_notice", "runtime_snapshot", "context_budget"} or message.get("projection_only"):
             continue
         # A summary with no reachable originals is still useful task memory.
         # Do not discard it just because it is a generated checkpoint.
@@ -119,11 +119,12 @@ def rebase_context(session, *, current_user_id: str | None = None, reason: str) 
             used += separator + size
     projection = [records[i] for i in sorted(selected)]
 
+    history_store.seal_window(session)
     session.context_epoch += 1
     session.frozen_system_messages = []
     session.frozen_tools_hash = ""
     session.frozen_history_prefix_hash = ""
-    session.context_state = {}
+    session.context_state = {"timeline": session.context_state.get("timeline", {})}
     session.messages = rules
     if records:
         handoff = context_message_adapter.make_internal_user_message(

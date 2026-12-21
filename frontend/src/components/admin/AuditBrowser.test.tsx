@@ -11,7 +11,7 @@ vi.mock("../workbench/ChatTimeline", () => ({ ChatTimeline: ({ messages }: { mes
 const items = ["a", "b"].map((id) => ({ session_id: id, conversation_id: id, title: `会话 ${id}`, host_name: "test", message_count: 230, created_at: "2026-01-01T00:00:00Z", last_message_at: "2026-02-01T00:00:00Z" }));
 const page = { items, total: 650, limit: 50, offset: 0 };
 function detail(id: string): AuditConversationDetail {
-  return { session_id: id, title: id, host_name: "test", message_count: 230, allow_network: false, created_at: "2026-01-01", audit: items.find((item) => item.session_id === id)!, messages: [], transcript: [{ id, role: "user", content: `内容 ${id}` }], transcript_page: { total: 230, start: 200, end: 230, has_more: true } };
+  return { session_id: id, title: id, host_name: "test", message_count: 230, allow_network: false, created_at: "2026-01-01", audit: items.find((item) => item.session_id === id)!, transcript: [{ id, role: "user", content: `内容 ${id}` }], transcript_page: { total: 230, start: 200, end: 230, has_more: true } };
 }
 function deferred<T>() {
   let resolve!: (value: T) => void;

@@ -191,7 +191,7 @@ def test_agent_engine_injects_runtime_state_context(monkeypatch, tmp_path):
     )
 
     asyncio.run(collect_stream(session, "continue"))
-    system_messages = [message for message in observed_messages[0] if message.get("role") == "system"]
+    system_messages = [message for message in observed_messages[0] if message.get("content", "").startswith("[当前运行状态")]
     merged = "\n".join(str(message.get("content", "")) for message in system_messages)
     assert "workboard_state" in merged
     assert "elicitation_state" in merged
@@ -250,10 +250,10 @@ def test_agent_engine_injects_platform_and_host_system_prompts(monkeypatch, tmp_
 
     asyncio.run(collect_stream(session, "hello"))
 
-    system_messages = [message for message in observed_messages[0] if message.get("role") == "system"]
+    system_messages = [message for message in observed_messages[0] if message.get("content", "").startswith("[当前运行状态")]
     assert any("平台=AetherCore 用户=u-100" in str(message.get("content", "")) for message in system_messages)
     assert any("页面=/orders" in str(message.get("content", "")) for message in system_messages)
-    assert any("## 宿主信息" in str(message.get("content", "")) for message in system_messages)
+    assert any("宿主观察资料" in str(message.get("content", "")) for message in system_messages)
 
 
 def test_agent_engine_fallback_conversation_inherits_platform_context(monkeypatch, tmp_path):
@@ -414,27 +414,27 @@ def test_agent_engine_refreshes_host_tools_between_model_rounds(monkeypatch, tmp
         current_round = rounds["value"]
         rounds["value"] += 1
         if current_round == 0:
-            assert "load_dynamic_tool" in names
+            assert "call_tool" in names and "load_dynamic_tool" in messages[-1]["content"]
             assert "dynamic_task_tool" not in names
             yield {
                 "choices": [{
                     "delta": {"tool_calls": [{
                         "index": 0,
                         "id": "call_load_dynamic",
-                        "function": {"name": "load_dynamic_tool", "arguments": "{}"},
+                        "function": {"name": "call_tool", "arguments": '{"name":"load_dynamic_tool","arguments":{}}'},
                     }]},
                     "finish_reason": "tool_calls",
                 }]
             }
             return
         if current_round == 1:
-            assert "dynamic_task_tool" in names
+            assert names == observed_tool_names[0] and "dynamic_task_tool" in messages[-1]["content"]
             yield {
                 "choices": [{
                     "delta": {"tool_calls": [{
                         "index": 0,
                         "id": "call_dynamic_task",
-                        "function": {"name": "dynamic_task_tool", "arguments": '{"task_id":"task-1"}'},
+                        "function": {"name": "call_tool", "arguments": '{"name":"dynamic_task_tool","arguments":{"task_id":"task-1"}}'},
                     }]},
                     "finish_reason": "tool_calls",
                 }]
@@ -845,7 +845,7 @@ def test_agent_engine_aborts_running_tool_and_allows_next_message(monkeypatch, t
     initialize_store(tmp_path)
 
     async def fake_stream_chat_completion(config, messages, tools, **kwargs) -> AsyncGenerator[dict, None]:
-        user_messages = [message for message in messages if message.get("role") == "user"]
+        user_messages = [message for message in messages if message.get("role") == "user" and not message["content"].startswith("[当前运行状态")]
         latest_user = str(user_messages[-1].get("content", "")) if user_messages else ""
         if latest_user == "stop me":
             yield {

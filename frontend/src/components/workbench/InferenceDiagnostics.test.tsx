@@ -26,7 +26,7 @@ function renderReasonText(reasons: InferenceAttempt["telemetry"]["divergence_rea
     turn_index: 1,
     model: "test-model",
     status: "completed",
-    telemetry: { cache_friendly_prompt_mode: true, divergence_reason: reason, prefix_diverged_at_index: 0 },
+    telemetry: { divergence_reason: reason, prefix_diverged_at_index: 0 },
   }));
 
   const container = document.createElement("div");

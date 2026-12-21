@@ -86,8 +86,11 @@ def mock_transport(delay: float = 0) -> httpx.MockTransport:
         messages = payload.get("messages", [])
         prompt = max(1, sum(len(str(item.get("content") or "")) for item in messages) // 4)
         if "tool_name" in step:
+            if not any(t["function"]["name"] == "call_tool" for t in payload.get("tools", [])):
+                raise AssertionError("Mock requested a host tool without a model-facing call_tool declaration")
+            arguments = {"name": step["tool_name"], "arguments": step.get("arguments", {})}
             delta = {"tool_calls": [{"index": 0, "id": f"eval-call-{context.mock_step_index}", "type": "function",
-                                     "function": {"name": step["tool_name"], "arguments": json.dumps(step.get("arguments", {}))}}]}
+                                     "function": {"name": "call_tool", "arguments": json.dumps(arguments)}}]}
             reason = "tool_calls"
         else:
             delta, reason = {"content": step.get("content", "本轮评测任务已完成。")}, "stop"
@@ -134,11 +137,10 @@ async def isolated_runtime(*, storage: Path, mock: bool, concurrency: int, mock_
         store_service._db_path = previous_db
 
 
-def setup_session(case: dict, friendly: bool):
+def setup_session(case: dict):
     session = session_service.get_or_create()
     session.host_name = case["site"]
     session.host_context = case.get("host_context", {})
-    session.cache_friendly_prompt_mode = friendly
     unique = {item["tool_name"]: item for item in reversed(case.get("tool_fixtures", []))}
     session.host_tools = [{"name": name, "description": item.get("description", name), "kind": "http",
                            "endpoint": f"/tools/{name}/invoke", "method": "POST", "requires_auth": False,
@@ -149,8 +151,8 @@ def setup_session(case: dict, friendly: bool):
     return session
 
 
-async def run_case(service: AgentRunService, case: dict, friendly: bool, timeout: float, *, retain_session: bool = False) -> dict:
-    session = await asyncio.to_thread(setup_session, case, friendly)
+async def run_case(service: AgentRunService, case: dict, timeout: float, *, retain_session: bool = False) -> dict:
+    session = await asyncio.to_thread(setup_session, case)
     fixtures = EvalFixtures(case.get("tool_fixtures", []), mock_steps=case.get("mock_steps", []))
     token = active_eval_fixtures.set(fixtures)
     started = perf_counter()
@@ -218,9 +220,9 @@ def summarize(results: list[dict]) -> dict:
             "ttft_p95_ms": percentile(ttft, .95)}
 
 
-async def evaluate(service: AgentRunService, cases: list[dict], *, repeats: int, friendly: bool, timeout: float) -> dict:
-    results = [await run_case(service, case, friendly, timeout) for case in cases for _ in range(repeats)]
-    return {"cache_friendly_prompt_mode": friendly, "k": repeats, "summary": summarize(results), "runs": results}
+async def evaluate(service: AgentRunService, cases: list[dict], *, repeats: int, timeout: float) -> dict:
+    results = [await run_case(service, case, timeout) for case in cases for _ in range(repeats)]
+    return {"k": repeats, "summary": summarize(results), "runs": results}
 
 
 def add_common_arguments(parser: argparse.ArgumentParser) -> None:
@@ -252,7 +254,6 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run golden cases against an isolated Agent Harness")
     parser.add_argument("--cases", type=Path, default=HERE / "examples.json")
     parser.add_argument("--repeats", type=int, default=1)
-    parser.add_argument("--cache-friendly", action="store_true")
     add_common_arguments(parser)
     args = parser.parse_args()
     if args.repeats < 1 or args.timeout <= 0:
@@ -260,7 +261,7 @@ def main() -> int:
 
     async def run(storage):
         async with isolated_runtime(storage=storage, mock=args.mock_llm, concurrency=1) as service:
-            return await evaluate(service, read_cases(args.cases), repeats=args.repeats, friendly=args.cache_friendly, timeout=args.timeout)
+            return await evaluate(service, read_cases(args.cases), repeats=args.repeats, timeout=args.timeout)
 
     with TemporaryDirectory(prefix="aethercore-eval-") as directory:
         result = asyncio.run(run(Path(directory)))

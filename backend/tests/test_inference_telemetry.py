@@ -56,5 +56,5 @@ def test_legacy_attempt_rows_survive_telemetry_migration(tmp_path):
     history_store.start_attempt("legacy", "new", {"run_id": "run-1", "trace_id": "run-1", "turn_index": 1}, prefix=fingerprint)
     history_store.update_attempt_telemetry("legacy", "new", {"ttft_ms": 15, "prompt_tokens": 4, "cached_tokens": 3})
     assert history_store.inference_attempts("legacy")["items"][0]["telemetry"]["trace_id"] == "run-1"
-    assert history_store.inference_summary("legacy")[0]["cached"] == 3
+    assert history_store.inference_summary("legacy")["cached"] == 3
     store_service.close_thread_connection()

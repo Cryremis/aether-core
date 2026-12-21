@@ -63,6 +63,8 @@ class ToolCatalogService:
         name = str(normalized.get("name") or "").strip()
         if not name:
             raise ToolCatalogValidationError("工具名称不能为空")
+        if name in {"call_tool", "discover_tools"}:
+            raise ToolCatalogValidationError("工具名称由运行时保留")
         normalized["name"] = name
         for field, default in (("headers", {}), ("tags", [])):
             if normalized.get(field) is None:

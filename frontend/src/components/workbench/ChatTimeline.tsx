@@ -4,10 +4,10 @@ import { defaultRangeExtractor, useVirtualizer } from "@tanstack/react-virtual";
 import { Terminal as XTerm } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
-import { MemoizedMarkdown, renderAssistantSegments, formatElapsedMs, formatTimestamp } from "../../pages/workbench/markdown";
+import { NoticeMarkdown, copyTextToClipboard, MemoizedMarkdown, renderAssistantSegments, formatElapsedMs, formatTimestamp } from "../../pages/workbench/markdown";
 import type { AssistantBlock, ChatMessage } from "../../pages/workbench/types";
 import { useAppPreferences } from "../../i18n";
-import { getTranscriptToolDetail, type InferenceAttempt, type SubagentRunSummary } from "../../api/client";
+import { getNoticeText, getTranscriptToolDetail, type InferenceAttempt, type SubagentRunSummary } from "../../api/client";
 import type { TranscriptStore } from "../../pages/workbench/transcriptStore";
 import { WorkbenchIcons as Icons } from "./WorkbenchIcons";
 import { InferenceMessageMetrics } from "./InferenceDiagnostics";
@@ -18,15 +18,16 @@ type ChatTimelineProps = {
   scrollToLatestRef?: RefObject<(() => void) | null>;
   transcriptStore?: TranscriptStore;
   sessionId?: string;
+  auditSessionId?: string;
   hasOlder?: boolean;
   loadingOlder?: boolean;
   olderError?: string;
   onLoadOlder?: () => void;
   loading: boolean;
   messages: ChatMessage[];
-  onForkUserMessage?: (messageId: string) => void;
+  onForkMessage?: (messageId: string) => void;
   onRerunFromMessage?: (messageId: string) => void;
-  onEditUserMessage?: (messageId: string, content: string) => void;
+  onEditMessage?: (messageId: string, content: string) => Promise<boolean>;
   onOpenSubagent?: (childSessionId: string) => void;
   subagents?: SubagentRunSummary[];
   actionsDisabled?: boolean;
@@ -175,19 +176,6 @@ function AssistantStatusBadge({ message }: { message: Extract<ChatMessage, { rol
   return (
     <div className="assistant-status-badge" title={status.detail}>
       <span>{status.label}</span>
-    </div>
-  );
-}
-
-function RuntimeNotice({ title, detail }: { title: string; detail?: string }) {
-  return (
-    <div className="runtime-notice" aria-live="polite">
-      <div className="runtime-notice__header">
-        <div className="runtime-notice__line" />
-        <div className="runtime-notice__title">{title}</div>
-        <div className="runtime-notice__line" />
-      </div>
-      {detail ? <div className="runtime-notice__detail">{detail}</div> : null}
     </div>
   );
 }
@@ -1026,152 +1014,133 @@ function ToolCard({ title, toolName, argumentsText, outputText, liveOutputText, 
   );
 }
 
-function UserMessageBubble({
-  message,
-  actionsDisabled,
-  editingMessageId,
-  onStartEdit,
-  onForkUserMessage,
-  onRerunFromMessage,
-  onEditUserMessage,
-  showTimestamp = false,
-}: {
-  message: Extract<ChatMessage, { role: "user" }>;
-  actionsDisabled: boolean;
-  editingMessageId: string | null;
-  onStartEdit: (messageId: string, content: string) => void;
-  onForkUserMessage?: (messageId: string) => void;
-  onRerunFromMessage?: (messageId: string) => void;
-  onEditUserMessage?: (messageId: string, content: string) => void;
-  showTimestamp?: boolean;
+type Notice = { id: string; title: string; detail?: string; eventType: string; summary?: string };
+
+function useCopy(content: string) {
+  const [copyLabel, setCopyLabel] = useState("复制");
+  useEffect(() => {
+    if (copyLabel === "复制") return;
+    const timer = window.setTimeout(() => setCopyLabel("复制"), 1800);
+    return () => window.clearTimeout(timer);
+  }, [copyLabel]);
+  const copy = async () => {
+    try { await copyTextToClipboard(content); setCopyLabel("已复制"); }
+    catch { setCopyLabel("复制失败"); }
+  };
+  return { copy, copyLabel };
+}
+
+function RuntimeNotice({ notice, sessionId, auditSessionId, timestamp }: {
+  notice: Notice; sessionId?: string; auditSessionId?: string; timestamp?: string | null;
 }) {
-  const [localEditingContent, setLocalEditingContent] = useState(message.content);
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-
-  const resizeTextarea = () => {
-    const textarea = textareaRef.current;
-    if (!textarea) return;
-    textarea.style.height = "auto";
-    textarea.style.height = `${Math.min(Math.max(textarea.scrollHeight, 120), window.innerHeight * 0.56)}px`;
-  };
-
-  useEffect(() => {
-    if (editingMessageId === message.id && textareaRef.current) {
-      setLocalEditingContent(message.content);
-      textareaRef.current.focus();
-      const length = textareaRef.current.value.length;
-      textareaRef.current.setSelectionRange(length, length);
-      requestAnimationFrame(resizeTextarea);
-    }
-  }, [editingMessageId, message.id, message.content]);
-
-  useEffect(() => {
-    if (editingMessageId === message.id) {
-      resizeTextarea();
-    }
-  }, [editingMessageId, message.id, localEditingContent]);
-
-  const handleSaveEdit = () => {
-    const trimmed = localEditingContent.trim();
-    if (!trimmed) return;
-    onEditUserMessage?.(message.id, trimmed);
-    onStartEdit("", "");
-  };
-
-  const handleEditKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
-      event.preventDefault();
-      handleSaveEdit();
-    }
-    if (event.key === "Escape") {
-      event.preventDefault();
-      onStartEdit("", "");
-    }
-  };
-
-  const isEditing = editingMessageId === message.id;
-
-  return (
-    <div className="message-row user">
-      <div className={`bubble user-bubble user-bubble--interactive${isEditing ? " user-bubble--editing" : ""}`}>
-        <div className="user-bubble__actions" aria-label="message actions">
-          <button
-            type="button"
-            className="user-bubble__action-btn"
-            title="Fork 新会话"
-            disabled={actionsDisabled || isEditing}
-            onClick={() => onForkUserMessage?.(message.id)}
-          >
-            <Icons.Fork />
-          </button>
-          <button
-            type="button"
-            className="user-bubble__action-btn"
-            title="从此重跑"
-            disabled={actionsDisabled || isEditing}
-            onClick={() => onRerunFromMessage?.(message.id)}
-          >
-            <Icons.Rerun />
-          </button>
-          <button
-            type="button"
-            className="user-bubble__action-btn"
-            title="编辑并重跑"
-            disabled={actionsDisabled || isEditing}
-            onClick={() => onStartEdit(message.id, message.content)}
-          >
-            <Icons.Pencil />
-          </button>
-        </div>
-        {isEditing ? (
-          <div className="user-bubble__edit-panel">
-            <textarea
-              ref={textareaRef}
-              className="user-bubble__edit-textarea"
-              value={localEditingContent}
-              onChange={(e) => setLocalEditingContent(e.target.value)}
-              onKeyDown={handleEditKeyDown}
-            />
-            <div className="user-bubble__edit-actions">
-              <button
-                type="button"
-                className="user-bubble__edit-cancel user-bubble__edit-icon-btn"
-                onClick={() => onStartEdit("", "")}
-                title="取消"
-              >
-                <Icons.Close />
-              </button>
-              <button
-                type="button"
-                className="user-bubble__edit-save user-bubble__edit-icon-btn"
-                disabled={!localEditingContent.trim()}
-                onClick={handleSaveEdit}
-                title="保存并重跑"
-              >
-                <Icons.Check />
-              </button>
-            </div>
-          </div>
-        ) : (
-          <MemoizedMarkdown content={message.content} />
-        )}
-        {showTimestamp && message.timestamp ? <TimestampBadge timestamp={message.timestamp} /> : null}
-      </div>
-    </div>
-  );
-}
-
-function CompactionSummary({ content }: { content: string }) {
+  const { inferenceTelemetry } = useAppPreferences();
   const [open, setOpen] = useState(false);
-  return (
-    <details className="timeline-compaction-summary" onToggle={(event) => setOpen(event.currentTarget.open)}>
-      <summary>查看压缩摘要</summary>
-      {open && <div className="timeline-compaction-summary__body"><MemoizedMarkdown content={content} /></div>}
-    </details>
-  );
+  const [text, setText] = useState<string>();
+  const [failed, setFailed] = useState(false);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [raw, setRaw] = useState(false);
+  const body = notice.summary ?? text;
+  const { copy, copyLabel } = useCopy(body ?? "");
+  const compact = notice.eventType === "context_compacted";
+  const target = auditSessionId || sessionId;
+  const interactive = (notice.eventType === "context_compacted" || notice.eventType === "skill_injected")
+    && !!(notice.summary || auditSessionId || (sessionId && inferenceTelemetry));
+  useEffect(() => {
+    if (!open || !interactive) return;
+    dialog.current?.showModal();
+    if (notice.summary || !target) return;
+    let current = true;
+    getNoticeText(target, notice.id, !!auditSessionId).then(
+      body => { if (current) setText(body); },
+      () => { if (current) setFailed(true); },
+    );
+    return () => { current = false; };
+  }, [open, interactive, target, notice.id, notice.summary, auditSessionId]);
+  const banner = <>
+    <span className="runtime-notice__header">
+      <span className="runtime-notice__line" />
+      <span className="runtime-notice__title">{notice.title}</span>
+      <span className="runtime-notice__line" />
+    </span>
+    {notice.detail && <span className="runtime-notice__detail">{notice.detail}</span>}
+    {timestamp && <TimestampBadge timestamp={timestamp} />}
+  </>;
+  if (!interactive) return <div className="runtime-notice" role="status">{banner}</div>;
+  return <>
+    <button type="button" className="runtime-notice" aria-haspopup="dialog"
+      onClick={() => { setFailed(false); setText(undefined); setRaw(false); setOpen(true); }}>{banner}</button>
+    {open && createPortal(<dialog className="notice-dialog" ref={dialog} aria-label={notice.title}
+      onClose={() => setOpen(false)} onClick={e => { if (e.target === e.currentTarget) dialog.current?.close(); }}>
+      <section>
+        <header>
+          <div className="notice-dialog__symbol">{compact ? <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round" strokeLinecap="round"><path d="m3 7 9-4 9 4-9 4zM3 12l9 4 9-4M3 17l9 4 9-4"/></svg> : <Icons.Sparkles />}</div>
+          <div className="notice-dialog__heading">
+            <h2>{compact ? "上下文压缩" : "Skill 注入"}</h2>
+            <span>{notice.detail}</span>
+          </div>
+          <div className="notice-dialog__modes" role="group" aria-label="查看方式">
+            <button type="button" aria-pressed={!raw} onClick={() => setRaw(false)}>预览</button>
+            <button type="button" aria-pressed={raw} onClick={() => setRaw(true)}>原文</button>
+          </div>
+          <button type="button" className="icon-button" title={copyLabel} disabled={!body} onClick={copy}>
+            {copyLabel === "已复制" ? <Icons.Check /> : <Icons.Copy />}
+          </button>
+          <button type="button" className="icon-button" aria-label="关闭" onClick={() => dialog.current?.close()}><Icons.Close /></button>
+        </header>
+        <div className="notice-dialog__body" key={String(raw)}>
+          {body == null ? <span role="status">{failed ? "读取失败，请关闭后重试" : "加载中…"}</span>
+            : raw ? <pre>{body}</pre> : <NoticeMarkdown content={body} />}
+        </div>
+      </section>
+    </dialog>, document.body)}
+  </>;
 }
 
-type RowProps = Pick<ChatTimelineProps, "onForkUserMessage" | "onRerunFromMessage" | "onEditUserMessage" |
+function MessageEditor({ content, save, cancel }: { content: string; save: (value: string) => Promise<boolean>; cancel: () => void }) {
+  const [value, setValue] = useState(content);
+  const [saving, setSaving] = useState(false);
+  const input = useRef<HTMLTextAreaElement>(null);
+  useLayoutEffect(() => {
+    const el = input.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = Math.min(Math.max(el.scrollHeight, 120), window.innerHeight * 0.56) + "px";
+  }, [value]);
+  const submit = async () => {
+    if (saving || !value.trim()) return;
+    setSaving(true);
+    try { if (value === content || await save(value)) cancel(); }
+    finally { setSaving(false); }
+  };
+  return <div className="user-bubble__edit-panel">
+    <textarea ref={input} autoFocus aria-label="编辑消息" className="user-bubble__edit-textarea" value={value} disabled={saving}
+      onChange={e => setValue(e.target.value)} onKeyDown={e => {
+        if (e.nativeEvent.isComposing) return;
+        if (e.key === "Escape") cancel();
+        if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); void submit(); }
+      }} />
+    <div className="user-bubble__edit-actions">
+      <button type="button" className="user-bubble__edit-cancel user-bubble__edit-icon-btn" disabled={saving} title="取消" onClick={cancel}><Icons.Close /></button>
+      <button type="button" className="user-bubble__edit-save user-bubble__edit-icon-btn" disabled={saving || !value.trim()} title="保存" onClick={submit}><Icons.Check /></button>
+    </div>
+  </div>;
+}
+
+function MessageActions({ edit, rerun, fork, content, timestamp, disabled }: {
+  edit: () => void; rerun: () => void; fork: () => void; content: string; timestamp?: string | null; disabled: boolean;
+}) {
+  const { copy, copyLabel } = useCopy(content);
+  return <div className="message-actions" role="group" aria-label="消息操作">
+    <button type="button" title="编辑" disabled={disabled} onClick={edit}><Icons.Pencil /></button>
+    <button type="button" title="从此重跑" disabled={disabled} onClick={rerun}><Icons.Rerun /></button>
+    <button type="button" title="从此创建分支" disabled={disabled} onClick={fork}><Icons.Fork /></button>
+    <button type="button" title={copyLabel} onClick={copy}>{copyLabel === "已复制" ? <Icons.Check /> : <Icons.Copy />}</button>
+    {copyLabel === "复制失败" && <span role="alert">{copyLabel}</span>}
+    {timestamp && <TimestampBadge timestamp={timestamp} />}
+  </div>;
+}
+
+type RowProps = Pick<ChatTimelineProps, "auditSessionId" | "onForkMessage" | "onRerunFromMessage" | "onEditMessage" |
   "onOpenSubagent" | "subagents" | "sessionId" | "transcriptStore" | "inferenceAttempts" | "onOpenInference"> & {
   item: ChatMessage;
   editingMessageId: string | null;
@@ -1183,37 +1152,42 @@ type RowProps = Pick<ChatTimelineProps, "onForkUserMessage" | "onRerunFromMessag
 
 const TimelineRow = memo(function TimelineRow({
   item, transcriptStore, editingMessageId, handleStartEdit, hideReasoning,
-  onForkUserMessage, onRerunFromMessage, onEditUserMessage, onOpenSubagent,
-  subagents, sessionId, actionsDisabled, showMessageTimestamps, inferenceAttempts, onOpenInference,
+  onForkMessage, onRerunFromMessage, onEditMessage, onOpenSubagent,
+  subagents, sessionId, auditSessionId, actionsDisabled, showMessageTimestamps, inferenceAttempts, onOpenInference,
 }: RowProps) {
   const subscribe = useCallback((listener: () => void) => transcriptStore?.subscribeRow(item.id, listener) ?? (() => {}), [transcriptStore, item.id]);
   const getSnapshot = useCallback(() => transcriptStore?.get(item.id) ?? item, [transcriptStore, item]);
   const message = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
   const attempts = message.role === "assistant" && message.runId ? inferenceAttempts?.get(message.runId) : undefined;
   const metrics = attempts?.length && onOpenInference ? <InferenceMessageMetrics attempts={attempts} onOpen={onOpenInference} /> : null;
+  const [expanded, setExpanded] = useState(false);
+  const blocks = message.role === "assistant" ? message.blocks : [];
+  const last = blocks[blocks.length - 1];
+  const fold = message.role === "assistant" && !message.streaming && blocks.length > 1 &&
+    last?.kind === "content" && !!last.finalAnswerId && last.status === "done" && !!last.content.trim() &&
+    !blocks.some(b => b.kind === "tool" && b.status !== "done" ||
+      b.kind === "content" && (b.status === "aborted" || b.status === "incomplete"));
+  const actions = fold ? blocks.filter(b => b.kind === "tool").length : 0;
+  const answer = message.role === "assistant" && !message.streaming && last?.kind === "content" && last.status === "done" ? last : null;
+  const content = message.role === "user" ? message.content : answer?.content;
+  const target = answer?.finalAnswerId || message.id;
+  const editing = editingMessageId === message.id;
+  const editor = editing && content !== undefined ? <MessageEditor content={content}
+    save={value => onEditMessage?.(target, value) ?? Promise.resolve(false)} cancel={() => handleStartEdit("", "")} /> : null;
+  const toolbar = sessionId && !auditSessionId && content && !editing && (message.role === "user" || answer?.finalAnswerId)
+    ? <MessageActions content={content} disabled={actionsDisabled} timestamp={"timestamp" in message ? message.timestamp : null}
+        edit={() => handleStartEdit(message.id, content)} rerun={() => onRerunFromMessage?.(target)} fork={() => onForkMessage?.(target)} /> : null;
   return message.role === "user" ? (
-    <UserMessageBubble
-      key={message.id}
-      message={message}
-      actionsDisabled={actionsDisabled}
-      editingMessageId={editingMessageId}
-      onStartEdit={handleStartEdit}
-      onForkUserMessage={onForkUserMessage}
-      onRerunFromMessage={onRerunFromMessage}
-      onEditUserMessage={onEditUserMessage}
-      showTimestamp={showMessageTimestamps}
-    />
-  ) : message.role === "system_event" ? (
-    <div className={`timeline-system-event timeline-system-event--${message.eventType}`} role="status">
-      <div className="timeline-system-event__line" />
-      <div className="timeline-system-event__content">
-        <div className="timeline-system-event__label">{message.title}</div>
-        {showMessageTimestamps && message.timestamp ? <TimestampBadge timestamp={message.timestamp} /> : null}
-        {message.detail ? <div className="timeline-system-event__detail">{message.detail}</div> : null}
-        {message.summary && <CompactionSummary content={message.summary} />}
+    <div className="message-row user">
+      <div className={`bubble user-bubble${editing ? " user-bubble--editing" : ""}`}>
+        {editor ?? <MemoizedMarkdown content={message.content} />}
+        {showMessageTimestamps && message.timestamp && <TimestampBadge timestamp={message.timestamp} />}
+        {toolbar}
       </div>
-      <div className="timeline-system-event__line" />
     </div>
+  ) : message.role === "system_event" ? (
+    <RuntimeNotice notice={message} sessionId={sessionId} auditSessionId={auditSessionId}
+      timestamp={showMessageTimestamps ? message.timestamp : null} />
   ) : message.role === "elicitation_response" ? (
     <div key={message.id} className="message-row message-row--elicitation-response">
       <div className="elicitation-response-bubble">
@@ -1236,7 +1210,12 @@ const TimelineRow = memo(function TimelineRow({
   ) : (
     <div key={message.id} className="message-row assistant">
       <div className="assistant-content">
-        {renderAssistantSegments(message.blocks).map((segment) =>
+        {fold && <button className="turn-activity" type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+          <Icons.ChevronRight />
+          {message.elapsedMs != null && `用时 ${formatElapsedMs(message.elapsedMs)} · `}
+          {actions ? `执行 ${actions} 次动作` : "查看过程"}
+        </button>}
+        {renderAssistantSegments(fold && !expanded ? [last] : message.blocks).map((segment) =>
           segment.kind === "tool" ? (
             <ToolCard
               key={segment.id}
@@ -1258,9 +1237,9 @@ const TimelineRow = memo(function TimelineRow({
                 block.kind === "reasoning" ? (
                   <ReasoningBlock key={block.id} block={block} message={message} hideReasoning={hideReasoning} />
                 ) : block.kind === "runtime_notice" ? (
-                  <RuntimeNotice key={block.id} title={block.title} detail={block.detail} />
+                  <RuntimeNotice key={block.id} notice={block} sessionId={sessionId} auditSessionId={auditSessionId} />
                 ) : (
-                  <MemoizedMarkdown key={block.id} content={block.content} streaming={block.status === "streaming"} />
+                  editor && block.id === answer?.id ? <div key={block.id}>{editor}</div> : <MemoizedMarkdown key={block.id} content={block.content} streaming={block.status === "streaming"} />
                 ),
               )}
             </div>
@@ -1271,16 +1250,14 @@ const TimelineRow = memo(function TimelineRow({
         {showMessageTimestamps && message.timestamp ? (
           <TimestampBadge timestamp={message.timestamp} />
         ) : null}
-        {!message.streaming && message.responseStartedAt ? (
-          <TimestampBadge timestamp={message.responseStartedAt} />
-        ) : null}
         <AssistantStatusBadge message={message} />
         {message.streaming && message.responseStartedAt ? (
           <LiveElapsedBadge startTime={message.responseStartedAt} />
-        ) : message.elapsedMs !== null && message.elapsedMs >= 0 ? (
+        ) : !fold && message.elapsedMs !== null && message.elapsedMs >= 0 ? (
           <div className="elapsed-badge">{formatElapsedMs(message.elapsedMs)}</div>
         ) : null}
         {metrics}
+        {toolbar}
       </div>
     </div>
   );
@@ -1298,9 +1275,9 @@ export function ChatTimeline(props: ChatTimelineProps) {
   handlers.current = props;
   const actions = useMemo(() => ({
     handleStartEdit: (id: string) => setEditingMessageId(id || null),
-    onForkUserMessage: (id: string) => handlers.current.onForkUserMessage?.(id),
+    onForkMessage: (id: string) => handlers.current.onForkMessage?.(id),
     onRerunFromMessage: (id: string) => handlers.current.onRerunFromMessage?.(id),
-    onEditUserMessage: (id: string, content: string) => handlers.current.onEditUserMessage?.(id, content),
+    onEditMessage: (id: string, content: string) => handlers.current.onEditMessage?.(id, content) ?? Promise.resolve(false),
     onOpenSubagent: (id: string) => handlers.current.onOpenSubagent?.(id),
     onOpenInference: () => handlers.current.onOpenInference?.(),
   }), []);
@@ -1316,7 +1293,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
     getScrollElement,
     getItemKey,
     estimateSize,
-    gap: 32,
+    gap: 10,
     paddingStart: hasOlder ? 92 : 24,
     paddingEnd: 40,
     overscan: 5,
@@ -1360,7 +1337,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
 
   const renderRow = (item: ChatMessage) => (
     <TimelineRow key={item.id} item={item} {...actions} transcriptStore={transcriptStore}
-      sessionId={sessionId} subagents={subagents} hideReasoning={hideReasoning} inferenceAttempts={inferenceAttempts}
+      sessionId={sessionId} auditSessionId={props.auditSessionId} subagents={subagents} hideReasoning={hideReasoning} inferenceAttempts={inferenceAttempts}
       editingMessageId={item.id === editingMessageId ? editingMessageId : null}
       actionsDisabled={actionsDisabled} showMessageTimestamps={showMessageTimestamps} />
   );

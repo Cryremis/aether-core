@@ -463,7 +463,6 @@ class LlmClient:
                 try:
                     await durable_io(history_store.update_attempt_telemetry, trace["session_id"], attempt_id,
                                      {**timing.metrics(), "trace_id": trace.get("trace_id") or trace.get("run_id"),
-                                      "cache_friendly_prompt_mode": config.cache_friendly_prompt_mode,
                                       "compaction_triggered": "compaction" in str(trace.get("purpose"))})
                 except Exception:
                     logger.exception("Failed to persist inference metrics for attempt %s", attempt_id)

@@ -310,6 +310,8 @@ class ContextPipeline:
                 if any((m.get("provider_payload") or {}).get("complete_window") for m in sources):
                     return await archive_fallback("COMPACTION_NATIVE_SOURCE_MISSING")
             if not sources or (len(sources) == 1 and sources[0] is latest):
+                if can_keep_window():
+                    return await keep_window("COMPACTION_NO_HISTORY")
                 return await archive_fallback()
             keep = retention(source_window, pinned)
             inherited = [m for m in pinned if all(m is not item for item in source_window)]
@@ -471,7 +473,8 @@ class ContextPipeline:
 
     def _pinned_messages(self, messages):
         latest = latest_user_message(messages)
-        return [message for message in messages if message is latest or (
+        state = next((m for m in reversed(messages) if m.get("kind") == "runtime_snapshot"), None)
+        return [message for message in messages if message is latest or message is state or (
             message.get("role") == "system" and not message.get("is_boundary_marker")
             and message.get("kind") not in {"context_budget", "continuation_notice", "compact_summary"}
         )]
@@ -589,6 +592,9 @@ class ContextPipeline:
             guard()
         original, epoch, revision = session.messages, session.context_epoch, session.ledger_revision
         previous_state, audit_length = dict(session.context_state), len(session.compaction_audit)
+        from app.services.context.history_store import history_store
+        branch = session.branch_refs, session.branch_pending
+        history_store.seal_window(session)
         session.messages = candidate
         if getattr(llm_runtime, "api_format", "openai-compatible") != "openai-compatible":
             session.context_epoch += 1
@@ -610,6 +616,7 @@ class ContextPipeline:
             self.state_store.save(session, state)
         except Exception as exc:
             if prepared is None or session.ledger_revision == revision:
+                session.branch_refs, session.branch_pending = branch
                 session.messages, session.context_epoch = original, epoch
                 session.context_state = previous_state
                 del session.compaction_audit[audit_length:]

@@ -19,29 +19,7 @@ export type SkillItem = {
   source: string;
 };
 
-export type AssistantBlock =
-  | { id: string; kind: "reasoning"; content: string; started_at?: string | null; ended_at?: string | null; status?: string }
-  | { id: string; kind: "content"; content: string; status: "streaming" | "done" | "aborted" | "incomplete" }
-  | { id: string; kind: "elapsed"; elapsed_ms: number }
-  | {
-      id: string;
-      kind: "runtime_notice";
-      eventType: "runtime_recreated";
-      title: string;
-      detail?: string;
-    }
-  | {
-      id: string;
-      kind: "tool";
-      toolName?: string;
-      title: string;
-      meta: string;
-      argumentsText: string;
-      outputText: string;
-      liveOutputText?: string;
-      detailAvailable?: boolean;
-      status: "running" | "done" | "aborted";
-    };
+export type AssistantBlock = import("../../api/client").TranscriptAssistantBlock;
 
 export type AssistantSegment =
   | { id: string; kind: "bubble"; blocks: Array<Extract<AssistantBlock, { kind: "reasoning" | "content" | "runtime_notice" }>> }
@@ -55,7 +33,7 @@ export type TranscriptMessage =
       title: string;
       detail?: string;
       summary?: string;
-      eventType: "runtime_created" | "runtime_recreated" | "context_compacted" | "context_recovered" | "context_warning" | "context_blocked";
+      eventType: "skill_injected" | "runtime_created" | "runtime_recreated" | "context_compacted" | "context_recovered" | "context_warning" | "context_blocked";
       timestamp?: string | null;
     }
   | {

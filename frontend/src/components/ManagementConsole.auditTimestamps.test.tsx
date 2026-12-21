@@ -17,7 +17,6 @@ function buildAuditDetail(): AuditConversationDetail {
     message_count: 2,
     allow_network: false,
     created_at: "2026-10-22T07:36:00+00:00",
-    messages: [],
     transcript: [
       { id: "user-1", role: "user", content: "你好", timestamp: userTimestamp },
       {
@@ -52,7 +51,7 @@ describe("audit conversation timestamps", () => {
     const detail = buildAuditDetail();
     detail.transcript!.push({
       id: "compaction-1", role: "system_event", eventType: "context_compacted",
-      title: "上下文压缩（仅审计可见）", detail: "输入估算：1000 → 300 tokens。",
+      title: "上下文已压缩", detail: "输入估算：1000 → 300 tokens。",
       summary: "## 压缩后的任务\n保留事实 192.0.2.10", timestamp: assistantTimestamp,
     });
     const messages = convertAuditDetailToChatMessages(detail);
@@ -62,8 +61,8 @@ describe("audit conversation timestamps", () => {
         <ChatTimeline loading={false} messages={messages} actionsDisabled={true} showMessageTimestamps={true} />
       </AppPreferencesProvider>,
     );
-    expect(html).toContain("查看压缩摘要");
-    expect(html).toContain("<details");
+    expect(html).toContain('aria-haspopup="dialog"');
+    expect(html).not.toContain("<details");
     expect(html).not.toContain("保留事实 192.0.2.10");
   });
 
@@ -74,18 +73,8 @@ describe("audit conversation timestamps", () => {
     expect(messages[1]).toMatchObject({ role: "assistant", timestamp: assistantTimestamp });
   });
 
-  it("maps timestamps from the legacy message fallback", () => {
-    const detail = buildAuditDetail();
-    detail.transcript = undefined;
-    detail.messages = [
-      { role: "user", content: "你好", timestamp: userTimestamp },
-      { role: "assistant", content: "你好，我是 AetherCore。", timestamp: assistantTimestamp },
-    ];
-
-    const messages = convertAuditDetailToChatMessages(detail);
-
-    expect(messages[0]).toMatchObject({ role: "user", timestamp: userTimestamp });
-    expect(messages[1]).toMatchObject({ role: "assistant", timestamp: assistantTimestamp });
+  it("does not reconstruct an audit timeline from raw model messages", () => {
+    expect(convertAuditDetailToChatMessages({ messages: [{ role: "user", content: "private" }] } as unknown as AuditConversationDetail)).toEqual([]);
   });
 
   it("keeps workbench rendering unchanged unless timestamp display is enabled", () => {

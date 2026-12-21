@@ -65,7 +65,6 @@ class AgentRunService:
     """Manage decoupled background agent runs and SSE subscribers."""
 
     _ABORT_GRACE_SECONDS = 5.0
-    _LIVE_OUTPUT_PREVIEW_LIMIT = 4000
 
     def __init__(self) -> None:
         self._runs: dict[str, LiveRunState] = {}
@@ -714,8 +713,8 @@ class AgentRunService:
                 from app.services.context.history_store import history_store
                 await durable_io(history_store.recover_attempts, session, include_run_id=run_id)
                 if self._status_for_event(terminal_event) in {"failed", "cancelled", "timed_out"}:
-                    self._persist_aborted_projection(session, run_id)
-                self._finalize_transcript(session)
+                    self._persist_aborted_projection(session, run_id, terminal_event)
+                await durable_io(self._finalize_transcript, session)
                 finalize_replay = True
             except Exception:
                 logger.exception("Failed to finalize transcript for agent run %s", run_id)
@@ -900,141 +899,34 @@ class AgentRunService:
         if not isinstance(blocks, list):
             return
 
+        from app.runtime.timeline import apply
+        apply(blocks, event)
         if event.type == "assistant_visible_started":
-            assistant["response_started_at"] = active_view.get("updated_at")
-        elif event.type == "reasoning_delta":
-            block = self._find_or_create_block(blocks, kind="reasoning", prefix="live-reasoning", part_id=payload.get("part_id"))
-            block["content"] = f"{block.get('content', '')}{str(payload.get('delta') or '')}"
-        elif event.type == "content_delta":
-            block = self._find_or_create_block(blocks, kind="content", prefix="live-content", part_id=payload.get("part_id"))
-            block["content"] = f"{block.get('content', '')}{str(payload.get('delta') or '')}"
-            block["status"] = "streaming"
-        elif event.type == "content_completed":
-            for block in blocks:
-                if isinstance(block, dict) and block.get("kind") == "content" and (
-                    block.get("id") == (event.part_id or payload.get("part_id")) or
-                    (not (event.part_id or payload.get("part_id")) and block.get("status") == "streaming")
-                ):
-                    block["status"] = "incomplete" if payload.get("status") == "incomplete" else "done"
-        elif event.type == "tool_started":
-            tool_call_id = str(payload.get("id") or f"tool-{uuid.uuid4().hex}")
-            tool_block = {
-                "id": tool_call_id,
-                "kind": "tool",
-                "toolName": str(payload.get("tool_name") or "tool"),
-                "title": str(((payload.get("tool_display") or {}) if isinstance(payload.get("tool_display"), dict) else {}).get("title") or payload.get("tool_name") or "tool"),
-                "meta": str(((payload.get("tool_display") or {}) if isinstance(payload.get("tool_display"), dict) else {}).get("meta") or "tool"),
-                "argumentsText": self._pretty_json(payload.get("input")),
-                "outputText": "",
-                "liveOutputText": "",
-                "status": "running",
-            }
-            blocks.append(tool_block)
-        elif event.type == "tool_output_delta":
-            tool_id = str(payload.get("id") or "")
-            for block in blocks:
-                if isinstance(block, dict) and block.get("kind") == "tool" and str(block.get("id")) == tool_id:
-                    current_output = str(block.get("liveOutputText") or "")
-                    block["liveOutputText"] = self._append_live_output_preview(
-                        current_output,
-                        str(payload.get("text") or ""),
-                    )
-                    break
-        elif event.type == "tool_finished":
-            tool_id = str(payload.get("id") or "")
-            for block in blocks:
-                if isinstance(block, dict) and block.get("kind") == "tool" and str(block.get("id")) == tool_id:
-                    block["outputText"] = self._pretty_json(payload.get("output"))
-                    block["status"] = "aborted" if self._tool_output_aborted(payload.get("output")) else "done"
-                    block.pop("liveOutputText", None)
-                    break
-        elif event.type == "runtime_recreated":
-            blocks.append(
-                {
-                    "id": f"runtime-notice-{uuid.uuid4().hex}",
-                    "kind": "runtime_notice",
-                    "eventType": "runtime_recreated",
-                    "title": "沙箱已重建",
-                    "detail": str(payload.get("reason") or ""),
-                }
-            )
-        elif event.type == "aborted":
-            partial_content = str(payload.get("partial_content") or "")
-            for block in blocks:
-                if not isinstance(block, dict):
-                    continue
-                if block.get("kind") == "content" and str(block.get("status")) == "streaming":
-                    if partial_content:
-                        block["content"] = partial_content
-                    block["status"] = "aborted"
-                if block.get("kind") == "tool" and str(block.get("status")) == "running":
-                    block["status"] = "aborted"
-                    block["outputText"] = self._pretty_json({"summary": "工具执行已停止", "aborted": True})
-                    block.pop("liveOutputText", None)
+            assistant["response_started_at"] = active_view["updated_at"]
         elif event.type == "completed":
             assistant["streaming"] = False
             assistant["elapsedMs"] = int(payload.get("elapsed_ms") or self._active_elapsed_ms(session))
 
     def _finalize_transcript(self, session: AgentSession) -> None:
-        # transcript 是历史真相，只能从正式 messages 投影生成；
-        # active_run_view 只是运行态快照，不能回写成 persisted transcript。
+        # 所有展示端从同一分支读取，运行快照只用于增量恢复。
         session.transcript = transcript_service.build_session_transcript(session)
 
-    def _persist_aborted_projection(self, session: AgentSession, run_id: str) -> None:
+    def _persist_aborted_projection(self, session: AgentSession, run_id: str, terminal_event: AgentEvent) -> None:
         from app.services.context.message_adapter import context_message_adapter
         view = session.active_run_view or {}
         blocks = copy.deepcopy((view.get("assistant") or {}).get("blocks") or [])
         if view.get("run_id") != run_id or not blocks:
             return
-        for block in blocks:
-            if block.get("kind") == "tool" and block.get("status") == "running":
-                block["status"] = "aborted"
-                block["outputText"] = block.get("outputText") or '{"status":"unknown","summary":"运行已结束，工具实际结果待核对，未自动重复执行"}'
-            elif block.get("status") == "streaming":
-                block["status"] = "aborted"
-        for message in session.messages:
-            if message.get("run_id") == run_id and message.get("role") == "assistant":
-                message["visible_in_transcript"] = False
+        from app.runtime import timeline
+        timeline.apply(blocks, terminal_event)
+        elapsed = terminal_event.payload.get("elapsed_ms")
+        if elapsed is not None:
+            blocks.append({"kind": "elapsed", "elapsed_ms": int(elapsed)})
         projection = context_message_adapter.make_assistant_message(content=None, blocks=blocks,
             run_id=run_id, turn_index=max((int(m.get("turn_index", 0)) for m in session.messages), default=0), status="incomplete")
         # 展示快照仅生成 UI 投影；模型历史仍只来自原始响应和真实工具结果。
         projection["projection_only"] = True
         session.messages.append(projection)
-
-    def _find_or_create_block(self, blocks: list[dict[str, Any]], *, kind: str, prefix: str, part_id: str | None = None) -> dict[str, Any]:
-        for block in reversed(blocks):
-            if isinstance(block, dict) and block.get("kind") == kind and (not part_id or block.get("id") == part_id):
-                return block
-        block = {
-            "id": part_id or f"{prefix}-{uuid.uuid4().hex}",
-            "kind": kind,
-            "content": "",
-        }
-        if kind == "content":
-            block["status"] = "streaming"
-        blocks.append(block)
-        return block
-
-    def _pretty_json(self, value: Any) -> str:
-        if value is None:
-            return ""
-        if isinstance(value, str):
-            return value
-        try:
-            import json
-
-            return json.dumps(value, ensure_ascii=False, indent=2)
-        except Exception:  # noqa: BLE001
-            return str(value)
-
-    def _tool_output_aborted(self, value: Any) -> bool:
-        return isinstance(value, dict) and value.get("aborted") is True
-
-    def _append_live_output_preview(self, current_output: str, delta: str) -> str:
-        merged = f"{current_output}{delta}"
-        if len(merged) <= self._LIVE_OUTPUT_PREVIEW_LIMIT:
-            return merged
-        return merged[-self._LIVE_OUTPUT_PREVIEW_LIMIT :]
 
 
 agent_run_service = AgentRunService()

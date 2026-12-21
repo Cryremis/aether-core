@@ -10,7 +10,7 @@ import pytest
 
 from app.core.model_errors import ModelStreamError, public_run_error
 from app.core.config import settings
-from app.runtime.engine import agent_engine
+from app.services.context.tool_surface import budget_tools
 from app.services.context.history_store import history_store
 from app.services.context.message_adapter import context_message_adapter
 from app.services.context.summarizer import compaction_summarizer
@@ -239,12 +239,12 @@ def test_manual_compact_large_session_without_model_and_can_continue(monkeypatch
     from app.services.session_service import session_service
     session_service._sessions.pop(session.session_id)
     restored = session_service.get_or_create(session.session_id)
-    marker = next(index for index, item in enumerate(restored.transcript) if item["id"] == event["compaction_id"])
-    assert restored.transcript[marker]["title"] == "上下文已压缩"
-    assert "summary" not in restored.transcript[marker]
-    assistant = restored.transcript[marker + 1]
-    assert assistant["role"] == "assistant"
-    assert assistant["blocks"][0]["content"] == "".join(deltas)
+    blocks = next(row["blocks"] for row in restored.transcript
+                  if any(b["id"] == event["compaction_id"] for b in row.get("blocks", [])))
+    assert blocks[0]["id"] == event["compaction_id"]
+    assert blocks[0]["title"] == "上下文已压缩"
+    assert "summary" not in blocks[0]
+    assert blocks[1]["content"] == "".join(deltas)
 
 
 @pytest.mark.parametrize("abort", [False, True])
@@ -268,7 +268,7 @@ def test_manual_compact_recovers_reasoning_only_length_or_aborts(monkeypatch, tm
             context_message_adapter.make_assistant_message(content="完成" * 280, turn_index=turn),
         ])
     _, tail = split_checkpoint(session.messages, context_pipeline.estimator, 12000)
-    tools = agent_engine._tools_for_context_budget(session, tool_service.list_tool_schemas(session))
+    tools = budget_tools(session, tool_service.list_tool_schemas(session))
     tail_tokens = context_pipeline._estimate_request([{"role": "system", "content": "root"}, *tail], tools, runtime=config)
     monkeypatch.setattr(context_pipeline.budget.config, "compact_target_ratio", (tail_tokens + 450) / 373600)
     original = copy.deepcopy(session.messages)

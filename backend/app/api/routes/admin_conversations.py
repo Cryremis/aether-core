@@ -6,13 +6,9 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 
 from app.api.deps import AuthContext, require_admin
 from app.schemas.common import ApiResponse
-from app.schemas.session import SessionSummary
 from app.services.audit_transcript_service import audit_transcript_service
-from app.services.file_service import file_service
-from app.services.runtime_state import runtime_state_service
-from app.services.session_service import session_service
-from app.services.skill_service import skill_service
 from app.services.store import store_service
+from app.services.session_service import session_service
 from app.services.transcript_service import transcript_service
 
 router = APIRouter(prefix="/api/v1/admin/conversations", tags=["admin-conversations"])
@@ -63,7 +59,7 @@ def _inflate_conversation_summary(row: dict) -> dict:
 @router.get("")
 def list_admin_conversations(
     platform_id: int | None = Query(default=None),
-    limit: int | None = Query(default=None, ge=1, le=100),
+    limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     q: str = Query(default="", max_length=200),
     sort_by: Literal["last_message_at", "created_at", "updated_at", "message_count"] = Query(default="last_message_at"),
@@ -90,14 +86,13 @@ def list_admin_conversations(
         time_from=start, time_to=end, limit=limit, offset=offset,
     )
     page["items"] = [_inflate_conversation_summary(row) for row in page["items"]]
-    # 未传 limit 的既有调用方继续接收数组。
-    return ApiResponse(message="审计会话列表", data=page if limit is not None else page["items"])
+    return ApiResponse(message="审计会话列表", data=page)
 
 
 @router.get("/{session_id}")
 def get_admin_conversation_detail(
     session_id: str,
-    limit: int | None = Query(default=None, ge=1, le=100),
+    limit: int = Query(default=50, ge=1, le=100),
     before: int | None = Query(default=None, ge=0),
     auth: AuthContext = Depends(require_admin),
 ) -> ApiResponse:
@@ -106,43 +101,31 @@ def get_admin_conversation_detail(
         raise HTTPException(status_code=404, detail="会话不存在")
     _ensure_admin_conversation_access(conversation, auth)
 
-    if limit is not None:
-        try:
-            page = audit_transcript_service.read_page(conversation, limit=limit, before=before)
-        except LookupError as exc:
-            raise HTTPException(status_code=404, detail="会话历史不存在") from exc
-        metadata = page.pop("metadata")
-        workspace_id = metadata.get("workspace_id") or conversation.get("workspace_id")
-        return ApiResponse(message="审计会话详情", data={
-            "session_id": session_id, "workspace_id": workspace_id,
-            "conversation_id": conversation["conversation_id"], "title": conversation.get("title") or "新对话",
-            "host_name": metadata.get("host_name") or "", "message_count": page["transcript_page"]["total"],
-            "allow_network": bool(metadata.get("allow_network", True)),
-            "created_at": conversation.get("created_at"), "messages": [], **page,
-            "runtime": store_service.get_workspace_runtime(workspace_id) if workspace_id else None,
-            "audit": _inflate_conversation_summary(conversation),
-        })
-    session = session_service.get_or_create(session_id)
-    session.conversation_id = conversation.get("conversation_id")
-    transcript = transcript_service.build_audit_transcript(session)
-    summary = SessionSummary(
-        session_id=session.session_id,
-        workspace_id=session.workspace_id,
-        conversation_id=session.conversation_id,
-        title=conversation.get("title") or "新对话",
-        host_name=session.host_name,
-        message_count=len(transcript),
-        allow_network=session.allow_network,
-        created_at=datetime.fromisoformat(conversation["created_at"]) if conversation.get("created_at") else datetime.now(timezone.utc),
-        skills=skill_service.list_for_session(session),
-        files=file_service.list_sidebar_files(session),
-        messages=transcript_service.visible_session_messages(session),
-        transcript=transcript,
-        context_state=session.context_state,
-        runtime=store_service.get_workspace_runtime(session.workspace_id) if session.workspace_id else None,
-        workboard=runtime_state_service.get_workboard(session),
-        elicitation=runtime_state_service.get_elicitation(session),
-    )
-    payload = summary.model_dump(mode="json")
-    payload["audit"] = _inflate_conversation_summary(conversation)
-    return ApiResponse(message="审计会话详情", data=payload)
+    try:
+        page = audit_transcript_service.read_page(conversation, limit=limit, before=before)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail="会话历史不存在") from exc
+    metadata = page.pop("metadata")
+    workspace_id = metadata.get("workspace_id") or conversation.get("workspace_id")
+    return ApiResponse(message="审计会话详情", data={
+        "session_id": session_id, "workspace_id": workspace_id,
+        "conversation_id": conversation["conversation_id"], "title": conversation.get("title") or "新对话",
+        "host_name": metadata.get("host_name") or "", "message_count": page["transcript_page"]["total"],
+        "allow_network": bool(metadata.get("allow_network", True)),
+        "created_at": conversation.get("created_at"), **page,
+        "runtime": store_service.get_workspace_runtime(workspace_id) if workspace_id else None,
+        "audit": _inflate_conversation_summary(conversation),
+    })
+
+
+@router.get("/{session_id}/notices/{event_id}")
+def get_audit_notice(session_id: str, event_id: str, auth: AuthContext = Depends(require_admin)) -> ApiResponse:
+    conversation = store_service.get_conversation_by_session(session_id)
+    if not conversation:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    _ensure_admin_conversation_access(conversation, auth)
+    session = session_service.read_for_audit(conversation)
+    text = transcript_service.notice_text(session, event_id) if session else None
+    if text is None:
+        raise HTTPException(status_code=404, detail="通知正文不可用")
+    return ApiResponse(message="通知正文", data={"text": text})

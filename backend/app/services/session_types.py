@@ -38,6 +38,7 @@ class SessionRunContext:
     provider_payload: dict[str, Any] | None = None
     # 只在本次运行内保存实际系统前缀和工具投影，预算查询不重建一套不同的请求。
     context_system_messages: list[dict[str, Any]] = field(default_factory=list)
+    context_tail: list[dict[str, Any]] = field(default_factory=list)
     context_tools: list[dict[str, Any]] = field(default_factory=list)
 
     def request_abort(self) -> None:
@@ -61,6 +62,9 @@ class AgentSession:
     baseline_root: str = ""
     messages: list[dict[str, Any]] = field(default_factory=list)
     transcript: list[dict[str, Any]] = field(default_factory=list)
+    # Ordered immutable records before the current model window. The branch head is independent of model checkpoints.
+    branch_refs: list[list[str]] = field(default_factory=list)
+    branch_pending: list[dict[str, Any]] = field(default_factory=list, repr=False)
     compaction_audit: list[dict[str, Any]] = field(default_factory=list)
     host_context: dict[str, Any] = field(default_factory=dict)
     platform_files: list[dict[str, Any]] = field(default_factory=list)
@@ -84,10 +88,8 @@ class AgentSession:
     frozen_system_messages: list[dict[str, Any]] = field(default_factory=list)
     frozen_tools_hash: str = ""
     frozen_history_prefix_hash: str = ""
-    cache_friendly_prompt_mode: bool | None = None
-    cache_friendly_system_messages: list[dict[str, Any]] = field(default_factory=list)
-    cache_friendly_tools: list[dict[str, Any]] | None = None
     ledger_revision: int = 0
+    transcript_revision: int = -1
     checkpoint_generation: int = field(default=0, init=False, repr=False)
     message_schema_version: int = CONTEXT_MESSAGE_SCHEMA_VERSION
     allow_network: bool = True
@@ -101,11 +103,6 @@ class AgentSession:
     active_run: SessionRunContext | None = None
     last_abort: SessionRunContext | None = None
     active_run_view: dict[str, Any] | None = None
-
-    def uses_cache_friendly_prompt(self) -> bool:
-        from app.core.config import settings
-
-        return settings.cache_friendly_prompt_mode if self.cache_friendly_prompt_mode is None else self.cache_friendly_prompt_mode
 
     def touch(self) -> None:
         self.last_access = time.time()

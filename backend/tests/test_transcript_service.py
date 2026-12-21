@@ -58,7 +58,7 @@ def test_transcript_service_merges_tool_result_into_assistant_tool_block():
         },
     ]
 
-    transcript = transcript_service.build_chat_transcript(messages)
+    transcript = transcript_service.build_persisted_transcript(messages)
 
     assert len(transcript) == 2
     assert transcript[0]["role"] == "user"
@@ -86,7 +86,7 @@ def test_transcript_service_uses_canonical_display_for_sandbox_shell_alias():
         }
     ]
 
-    transcript = transcript_service.build_chat_transcript(messages)
+    transcript = transcript_service.build_persisted_transcript(messages)
     assert len(transcript) == 1
     block = transcript[0]["blocks"][0]
     assert block["kind"] == "tool"
@@ -138,7 +138,7 @@ def test_transcript_service_does_not_duplicate_tool_card_when_tool_result_arrive
         },
     ]
 
-    transcript = transcript_service.build_chat_transcript(messages)
+    transcript = transcript_service.build_persisted_transcript(messages)
     assert len(transcript) == 1
     assistant = transcript[0]
     tool_blocks = [block for block in assistant["blocks"] if block.get("kind") == "tool"]
@@ -167,7 +167,7 @@ def test_transcript_service_does_not_prepend_orphan_shell_before_reasoning_block
         },
     ]
 
-    transcript = transcript_service.build_chat_transcript(messages)
+    transcript = transcript_service.build_persisted_transcript(messages)
     assert len(transcript) == 1
     # first visible assistant item should remain the reasoning/content message
     assert transcript[0]["role"] == "assistant"
@@ -195,7 +195,7 @@ def test_transcript_service_preserves_runtime_notice_block():
         }
     ]
 
-    transcript = transcript_service.build_chat_transcript(messages)
+    transcript = transcript_service.build_persisted_transcript(messages)
     assert len(transcript) == 1
     assert transcript[0]["role"] == "assistant"
     assert transcript[0]["blocks"][0]["kind"] == "runtime_notice"
@@ -226,7 +226,7 @@ def test_transcript_service_preserves_elicitation_response_message():
         }
     ]
 
-    transcript = transcript_service.build_chat_transcript(messages)
+    transcript = transcript_service.build_persisted_transcript(messages)
     assert len(transcript) == 1
     assert transcript[0]["role"] == "elicitation_response"
     assert transcript[0]["id"] == "m_elicitation_1"
@@ -253,7 +253,7 @@ def test_transcript_service_keeps_committed_message_identity_stable():
         },
     ]
 
-    transcript = transcript_service.build_chat_transcript(messages)
+    transcript = transcript_service.build_persisted_transcript(messages)
 
     assert transcript[0]["id"] == "m_user_1"
     assert transcript[0]["role"] == "user"
@@ -284,7 +284,7 @@ def test_transcript_service_preserves_message_timestamps():
         },
     ]
 
-    transcript = transcript_service.build_chat_transcript(messages)
+    transcript = transcript_service.build_persisted_transcript(messages)
 
     assert transcript[0]["timestamp"] == "2026-10-22T07:36:29.049440+00:00"
     assert transcript[1]["timestamp"] == "2026-10-22T07:36:31.049440+00:00"

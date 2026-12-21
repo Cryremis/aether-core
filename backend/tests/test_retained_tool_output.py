@@ -5,7 +5,6 @@ from dataclasses import replace
 from types import MappingProxyType, SimpleNamespace
 from uuid import uuid4
 
-import pytest
 
 from app.services.session_types import AgentSession
 from app.services.tool_service import ToolCatalogSnapshot, tool_service
@@ -65,6 +64,8 @@ def test_business_timeout_is_preserved_and_call_timeout_is_separate(monkeypatch)
         captured.update(arguments=arguments, timeout=timeout_seconds)
         return ToolExecutionResult.success("host_tool.completed", "done")
     monkeypatch.setattr(tool_service, "_invoke_host_tool", invoke)
+    monkeypatch.setattr("app.services.tool_service.tool_catalog_service.snapshot",
+                        lambda session: SimpleNamespace(descriptors_by_name={"host_wait": descriptor}))
     result = asyncio.run(tool_service.execute(AgentSession(session_id="timeout_business"), "host_wait",
         {"task_id": "task", "timeout_seconds": 86400.5, "call_timeout_seconds": 7}, catalog_snapshot=snapshot))
     assert result.status == "success"

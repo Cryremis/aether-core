@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { getInferenceDiagnostics, setInferenceMode, type InferenceAttempt, type InferenceDiagnostics } from "../../api/client";
+import { getInferenceDiagnostics, type InferenceAttempt, type InferenceDiagnostics } from "../../api/client";
 
 export function useInferenceDiagnostics(sessionId: string, enabled: boolean, withSummary: boolean) {
   const [revision, setRevision] = useState(0);
@@ -58,13 +58,6 @@ export function useInferenceDiagnostics(sessionId: string, enabled: boolean, wit
     }
   }
 
-  const changeMode = (enabled: boolean) => request(async () => {
-    const effective = await setInferenceMode(sessionId, enabled);
-    setState((previous) => previous?.sessionId === sessionId
-      ? { sessionId, data: { ...previous.data, cache_friendly_prompt_mode: effective } } : previous);
-    refresh();
-  });
-
   const loadOlder = () => request(async () => {
     const cursor = data?.next_before;
     if (!cursor) return;
@@ -79,5 +72,5 @@ export function useInferenceDiagnostics(sessionId: string, enabled: boolean, wit
   });
 
   return { data, attemptsByRun, pending: pendingFor === sessionId, error: failure?.sessionId === sessionId ? failure.message : "",
-    refresh, changeMode, loadOlder };
+    refresh, loadOlder };
 }

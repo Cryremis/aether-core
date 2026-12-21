@@ -13,7 +13,6 @@ from app.main import app
 from app.services.auth_service import auth_service
 from app.services.context.message_adapter import context_message_adapter as adapter
 from app.services.context.history_store import history_store
-from app.services.context.summarizer import compaction_summarizer
 from app.services.llm_client import llm_client
 from app.services.session_service import session_service
 from app.services.store import store_service
@@ -80,8 +79,8 @@ def test_workbench_pages_visible_history_and_large_tool_output(tmp_path):
     restored = session_service.get_or_create(session.session_id)
     restored.context_state["timeline"] = {"revision": 1}
     assert client.get(f"{path}/transcript", params={"before": cursor}, headers=auth).status_code == 409
-    legacy = client.get(path, headers=auth).json()["data"]
-    assert len(legacy["transcript"]) == 17 and "messages" in legacy
+    default = client.get(path, headers=auth).json()["data"]
+    assert default["transcript_page"]["total"] == 17 and "messages" not in default
 
 
 def test_multiple_compactions_keep_full_user_history_and_audit_summaries_after_reload(tmp_path):
@@ -115,6 +114,10 @@ def test_multiple_compactions_keep_full_user_history_and_audit_summaries_after_r
     checkpoints = [m for m in transcript if m["role"] == "system_event"]
     assert len(checkpoints) == 2
     assert all("历史任务交接" in checkpoint["summary"] for checkpoint in checkpoints)
+    for checkpoint in checkpoints:
+        path = f"/api/v1/agent/sessions/{session_id}/notices/{checkpoint['id']}"
+        assert client.get(path).status_code == 401
+        assert client.get(path, headers=auth).json()["data"]["text"] == checkpoint["summary"]
     first = transcript.index(checkpoints[0])
     assert transcript[first - 1]["role"] == "assistant"
     assert transcript[first + 1]["content"] == "第9轮新任务"
@@ -210,3 +213,43 @@ def test_skill_injection_waits_for_the_whole_tool_group_before_next_model_input(
     assert wire[-2]["tool_call_id"] == "inspect"
     from app.services.context.integrity import context_integrity_validator
     assert context_integrity_validator.validate(wire).ok
+
+
+def test_skill_notice_reads_only_its_injected_version(tmp_path):
+    session, _, _ = setup_session(tmp_path)
+    session.messages.extend([
+        adapter.ensure_runtime_metadata({"role": "user", "content": value, "kind": "skill_context",
+                                         "injection_id": key, "visible_in_transcript": False}, turn_index=9)
+        for value, key in [("original", "skill1"), ("other", "skill2")]
+    ])
+    session.messages.append(adapter.make_assistant_message(content="ok", turn_index=9, blocks=[
+        {"id": "skill1", "kind": "runtime_notice", "eventType": "skill_injected", "title": "Skill"},
+        {"id": "final", "kind": "content", "content": "ok", "status": "done"},
+    ]))
+    session_service.persist(session)
+    client = TestClient(app)
+    for root in ("agent/sessions", "admin/conversations"):
+        path = f"/api/v1/{root}/{session.session_id}/notices/"
+        assert client.get(path + "skill1").status_code == 401
+        assert client.get(path + "skill1", headers=headers()).json()["data"]["text"] == "original"
+        assert client.get(path + "skill2", headers=headers()).status_code == 404
+
+
+def test_edit_and_rerun_refresh_history_page_boundaries(tmp_path):
+    session, _, _ = setup_session(tmp_path)
+    client = TestClient(app)
+    auth = headers()
+    root = f"/api/v1/agent/sessions/{session.session_id}"
+    timeline = f"/api/v1/agent/{session.session_id}/timeline"
+    page = client.get(root, params={"transcript_limit": 1}, headers=auth).json()["data"]
+    answer = page["transcript"][0]["id"]
+    edited = client.post(f"{timeline}/edit", headers=auth, json={
+        "message_id": answer, "content": "edited", "before": page["transcript_page"]["next_cursor"],
+    }).json()
+    before = edited["transcript_page"]["next_cursor"]
+    previous = client.get(root + "/transcript", params={"before": before}, headers=auth).json()["data"]
+    anchor = previous["transcript"][-1]
+    result = client.post(f"{timeline}/rerun", headers=auth, json={"message_id": answer}).json()
+    assert result["transcript"][-1] == anchor
+    assert result["rerun_prompt"] == anchor["content"]
+    assert result["transcript_page"]["total"] == 15

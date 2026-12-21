@@ -2,14 +2,14 @@ from __future__ import annotations
 
 import copy
 import json
-import shutil
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 
 from app.services import personal_memory
+from app.services.context import workspace_versions
+from app.services.context.history_store import history_store
 from app.services.session_service import session_service
 from app.services.session_types import AgentSession
 from app.services.store import store_service
@@ -41,7 +41,6 @@ class TimelineService:
     """会话时间线变更服务，统一承载 fork/rerun/edit 等分支语义。"""
 
     _TIMELINE_HISTORY_LIMIT = 120
-    _WORKSPACE_DIRS_TO_CLONE = ("skills", "work", "logs")
 
     def fork_from_message(
         self,
@@ -50,36 +49,34 @@ class TimelineService:
         source_conversation: dict[str, Any],
         source_message_id: str,
     ) -> TimelineForkResult:
-        source_index = self._require_message_index(source_session, source_message_id)
-        forked_messages = copy.deepcopy(source_session.messages[: source_index + 1])
+        history = history_store.branch(source_session)
+        source_index = self._require_message_index(history, source_message_id)
+        forked_messages = copy.deepcopy(history[:source_index + 1])
+        if forked_messages[-1].get("work_version") == "":
+            raise ValueError("该位置的工作区快照未成功，不能恢复文件")
 
         new_session = session_service.get_or_create()
-        if source_session.baseline_root:
-            session_service.bind_baseline_root(new_session, Path(source_session.baseline_root))
-        self._clone_workspace(source_session, new_session)
-        self._clone_host_and_assets(source_session, new_session)
+        try:
+            workspace_versions.branch(source_session, new_session, forked_messages)
+            session_service.clone_host_state(source_session, new_session)
+        except Exception:
+            session_service.delete_session(new_session.session_id)
+            raise
         new_session.messages = forked_messages
+        new_session.provider_binding = source_session.provider_binding
         positions = {m.get("message_id"): index for index, m in enumerate(forked_messages)}
         new_session.compaction_audit = [copy.deepcopy(record) for record in source_session.compaction_audit
             if positions.get(record.get("after_message_id"), source_index) < source_index]
-        allowed_message_ids = {
-            str(message.get("message_id") or "")
-            for message in forked_messages
-            if str(message.get("role") or "") in {"user", "assistant", "elicitation_response"}
-        }
-        new_session.transcript = [
-            copy.deepcopy(item)
-            for item in source_session.transcript
-            if str(item.get("id") or "") in allowed_message_ids
-        ]
+        new_session.transcript = transcript_service.build_session_transcript(new_session)
         new_session.allow_network = source_session.allow_network
+        new_session.allowed_tools = copy.deepcopy(source_session.allowed_tools)
+        new_session.disabled_capability_ids = list(source_session.disabled_capability_ids)
+        new_session.subagent_tools_enabled = source_session.subagent_tools_enabled
         new_session.message_schema_version = source_session.message_schema_version
-        new_session.context_state = copy.deepcopy(source_session.context_state)
         new_session.active_run = None
         new_session.last_abort = None
         new_session.active_run_view = None
         session_service.persist(new_session)
-        self._clone_metadata_state(source_session, new_session)
 
         # Inherit private mode before publishing the new conversation to peer searches.
         with store_service._connect() as db:
@@ -102,18 +99,6 @@ class TimelineService:
         store_service.touch_conversation(new_session.session_id, message_count=len(new_session.messages))
 
         self._append_timeline_event(
-            source_session,
-            action="fork",
-            payload={
-                "source_message_id": source_message_id,
-                "target_role": str(source_session.messages[source_index].get("role") or ""),
-                "forked_session_id": new_session.session_id,
-                "forked_conversation_id": new_session.conversation_id,
-                "prefix_count": len(forked_messages),
-            },
-        )
-        session_service.persist(source_session)
-        self._append_timeline_event(
             new_session,
             action="fork_origin",
             payload={
@@ -131,51 +116,68 @@ class TimelineService:
             source_message_id=source_message_id,
         )
 
+    def edit_message(self, *, session: AgentSession, source_message_id: str, content: str) -> None:
+        if not content.strip():
+            raise ValueError("编辑后的消息不能为空。")
+        history = history_store.branch(session)
+        index = self._require_message_index(history, source_message_id)
+        message = copy.deepcopy(history[index])
+        if message.get("content") == content:
+            return
+        if message["role"] == "assistant" and message.get("blocks"):
+            answer = next((block for block in reversed(message["blocks"])
+                           if block.get("kind") == "content" and block.get("finalAnswerId") == source_message_id), None)
+            if not answer:
+                raise ValueError("只能编辑已完成的最终回答")
+            answer["content"] = content
+        message["content"] = content
+        for field in ("provider_payload", "reasoning_content", "reasoning", "compression_meta"):
+            message.pop(field, None)
+        history[index] = message
+        session.messages = history
+        session.branch_refs = []
+        session.branch_pending = []
+        # 原生签名与推理状态依赖历史前缀，编辑后只重放规范消息，保留原始角色与工具配对。
+        for i in range(index + 1, len(history)):
+            if any(key in history[i] for key in ("provider_payload", "reasoning_content", "reasoning")):
+                history[i] = {k: v for k, v in history[i].items()
+                              if k not in {"provider_payload", "reasoning_content", "reasoning"}}
+        session.context_epoch += 1
+        session.frozen_system_messages = []
+        session.frozen_tools_hash = ""
+        session.frozen_history_prefix_hash = ""
+        session.context_state = {"timeline": session.context_state.get("timeline", {})}
+        self._append_timeline_event(session, action="edit", payload={
+            "source_message_id": source_message_id, "source_role": message["role"],
+        })
+        session_service.persist(session)
+        personal_memory.revoke_sources(session.session_id, [source_message_id])
+        transcript_service.current_transcript(session)
+
     def rerun_from_message(
         self,
         *,
         session: AgentSession,
         source_message_id: str,
-        edited_content: str | None = None,
     ) -> TimelineRerunResult:
-        source_index = self._require_message_index(session, source_message_id)
-        source_role = str(session.messages[source_index].get("role") or "")
-        anchor_index = self._resolve_user_anchor_index(session.messages, source_index)
-        anchor_message = session.messages[anchor_index]
+        history = history_store.branch(session)
+        source_index = self._require_message_index(history, source_message_id)
+        source_role = str(history[source_index].get("role") or "")
+        anchor_index = self._resolve_user_anchor_index(history, source_index)
+        anchor_message = history[anchor_index]
         anchor_message_id = str(anchor_message.get("message_id") or "")
-        original_prompt = str(anchor_message.get("content") or "")
-
-        rerun_prompt = original_prompt
+        rerun_prompt = str(anchor_message.get("content") or "")
         action = "rerun"
-        if edited_content is not None:
-            edited = edited_content.strip()
-            if not edited:
-                raise ValueError("编辑后的消息不能为空。")
-            rerun_prompt = edited
-            action = "edit"
-
-        before_count = len(session.messages)
-        first_changed = anchor_index if edited_content is not None else anchor_index + 1
-        changed_ids = [m["message_id"] for m in session.messages[first_changed:] if m.get("message_id")]
-        session.messages = copy.deepcopy(session.messages[: anchor_index + 1])
-        allowed_message_ids = {
-            str(message.get("message_id") or "")
-            for message in session.messages
-            if str(message.get("role") or "") in {"user", "assistant", "elicitation_response"}
-        }
-        session.transcript = [
-            copy.deepcopy(item)
-            for item in session.transcript
-            if str(item.get("id") or "") in allowed_message_ids
-        ]
+        before_count = len(history)
+        first_changed = anchor_index + 1
+        changed_ids = [m["message_id"] for m in history[first_changed:] if m.get("message_id")]
+        session.messages = copy.deepcopy(history[: anchor_index + 1])
+        session.branch_refs = []
+        session.branch_pending = []
+        earlier = {m.get("message_id") for m in history[:anchor_index]}
+        session.compaction_audit = [r for r in session.compaction_audit if r.get("after_message_id") in earlier]
         rerun_message_id = anchor_message_id
-        if edited_content is not None:
-            session.messages[anchor_index]["content"] = rerun_prompt
-            session.transcript = transcript_service.append_item(
-                session.transcript,
-                transcript_service.transcript_item_from_committed_message(session.messages[anchor_index]),
-            )
-            rerun_message_id = anchor_message_id
+        session.transcript = transcript_service.build_session_transcript(session)
         session.active_run = None
         session.last_abort = None
         session.active_run_view = None
@@ -191,7 +193,6 @@ class TimelineService:
                 "before_count": before_count,
                 "after_count": len(session.messages),
                 "truncated_count": max(0, before_count - len(session.messages)),
-                "edited": edited_content is not None,
                 "rerun_message_id": rerun_message_id,
             },
         )
@@ -208,20 +209,17 @@ class TimelineService:
             truncated_count=max(0, before_count - len(session.messages)),
         )
 
-    def _require_message_index(self, session: AgentSession, message_id: str) -> int:
-        target = message_id.strip()
-        if not target:
-            raise ValueError("message_id 不能为空。")
-        from app.services.context.history_store import history_store
-        expanded = history_store.expand_history(session.session_id, session.messages)
-        if any(str(item.get("message_id") or "") == target for item in expanded):
-            if expanded != session.messages:
-                session.provider_binding = "timeline_changed"
-            session.messages = expanded
-        for index, message in enumerate(session.messages):
-            if str(message.get("message_id") or "") == target:
-                return index
-        raise ValueError("目标消息不存在，可能已被重写。")
+    def _require_message_index(self, history, message_id: str) -> int:
+        for index, item in enumerate(history):
+            if item.get("message_id") != message_id.strip():
+                continue
+            if (item.get("role") not in {"user", "assistant"} or item.get("tool_calls")
+                    or not transcript_service._is_visible(item) or item.get("is_compact_summary")
+                    or item.get("projection_only") or item.get("kind") == "runtime_snapshot"
+                    or item.get("status") in {"aborted", "incomplete"}):
+                raise ValueError("仅可从用户消息或已完成的回答分支")
+            return index
+        raise ValueError("目标消息不存在")
 
     def _resolve_user_anchor_index(self, messages: list[dict[str, Any]], start_index: int) -> int:
         if start_index < 0 or start_index >= len(messages):
@@ -235,69 +233,6 @@ class TimelineService:
             if str(item.get("content") or "").strip():
                 return index
         raise ValueError("未找到可重跑的用户消息。")
-
-    def _clone_workspace(self, source_session: AgentSession, target_session: AgentSession) -> None:
-        if source_session.workspace is None or target_session.workspace is None:
-            return
-        for dir_name in self._WORKSPACE_DIRS_TO_CLONE:
-            source_dir = source_session.workspace.root / dir_name
-            target_dir = target_session.workspace.root / dir_name
-            self._copy_dir_contents(source_dir, target_dir)
-
-    def _clone_metadata_state(self, source_session: AgentSession, target_session: AgentSession) -> None:
-        if source_session.workspace is None or target_session.workspace is None:
-            return
-        source_metadata = source_session.workspace.metadata_dir
-        target_metadata = target_session.workspace.metadata_dir
-        if not source_metadata.exists():
-            return
-        target_metadata.mkdir(parents=True, exist_ok=True)
-        for item in source_metadata.iterdir():
-            if item.name in {"session.json", "workspace_sync_checkpoint.json", "workspace_sync_failed.json", "workspace_sync_pending.json"}:
-                continue
-            if item.is_file() and item.suffix == ".json":
-                target_file = target_metadata / item.name
-                shutil.copy2(item, target_file)
-                self._rewrite_metadata_session_id(target_file, target_session.session_id)
-
-    def _copy_dir_contents(self, source_dir: Path, target_dir: Path) -> None:
-        if not source_dir.exists():
-            return
-        target_dir.mkdir(parents=True, exist_ok=True)
-        for item in source_dir.iterdir():
-            target_path = target_dir / item.name
-            if target_path.exists():
-                if target_path.is_dir():
-                    shutil.rmtree(target_path, ignore_errors=True)
-                else:
-                    target_path.unlink(missing_ok=True)
-            if item.is_dir():
-                shutil.copytree(item, target_path)
-            else:
-                shutil.copy2(item, target_path)
-
-    def _rewrite_metadata_session_id(self, metadata_file: Path, session_id: str) -> None:
-        if metadata_file.name not in {"workboard.json", "elicitation.json"}:
-            return
-        try:
-            payload = json.loads(metadata_file.read_text(encoding="utf-8"))
-        except Exception:
-            return
-        if not isinstance(payload, dict):
-            return
-        payload["session_id"] = session_id
-        metadata_file.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-
-    def _clone_host_and_assets(self, source_session: AgentSession, target_session: AgentSession) -> None:
-        session_service.clone_host_state(source_session, target_session)
-        target_session.platform_files = copy.deepcopy(source_session.platform_files)
-        target_session.platform_skills = copy.deepcopy(source_session.platform_skills)
-        target_session.uploaded_skills = copy.deepcopy(source_session.uploaded_skills)
-        target_session.uploads = copy.deepcopy(source_session.uploads)
-        target_session.artifacts = copy.deepcopy(source_session.artifacts)
 
     def _build_fork_metadata(
         self,

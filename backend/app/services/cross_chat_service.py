@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 import uuid
@@ -395,7 +396,7 @@ class CrossChatService:
     def has_steering(self, session, run_id: str) -> bool:
         return bool(session.conversation_id and cross_chat_store.steering(session.conversation_id, run_id))
 
-    async def apply_steering(self, session, run_id: str, turn_index: int) -> list[dict]:
+    async def apply_steering(self, session, run_id: str, turn_index: int, blocks: list[dict]) -> list[dict]:
         if not session.conversation_id:
             return []
         committed = []
@@ -412,6 +413,17 @@ class CrossChatService:
             message = context_message_adapter.make_user_message(self._delivery_text(delivery, source), turn_index=turn_index)
             message["input_origin"] = "cross_chat"
             message["message_id"] = f"msg_{delivery_id}"
+            if not committed and blocks:
+                # Seal the current activity group before the incoming user item.
+                segment = context_message_adapter.make_assistant_message(
+                    content=None, blocks=copy.deepcopy(blocks), turn_index=turn_index, run_id=run_id,
+                )
+                segment.update(projection_only=True, sealed_segment=True)
+                message["preceding_segment"] = segment["message_id"]
+                session.messages.append(segment)
+                session.transcript = transcript_service.append_item(session.transcript,
+                    transcript_service.assistant_item_from_blocks(message_id=segment["message_id"],
+                        blocks=blocks, elapsed_ms=None, timestamp=segment["timestamp"]))
             session.messages.append(message)
             session.transcript = transcript_service.append_item(
                 session.transcript, transcript_service.transcript_item_from_committed_message(message),

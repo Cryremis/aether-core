@@ -84,7 +84,7 @@ async def load(args, storage: Path) -> dict:
                     f"记录 {index + 1}/{turn + 1}。阅读下文，然后简短确认。\n{padding}" for turn in range(args.turns)],
                     "assertions": []}
                 try:
-                    result = await run_case(service, case, args.cache_friendly, args.timeout, retain_session=True)
+                    result = await run_case(service, case, args.timeout, retain_session=True)
                 except Exception as exc:
                     results.append({"passed": False, "status": type(exc).__name__})
                 else:
@@ -126,7 +126,6 @@ def main() -> int:
     parser.add_argument("--turns", type=int, default=4)
     parser.add_argument("--prompt-chars", type=int, default=1200)
     parser.add_argument("--mock-latency-ms", type=float, default=2)
-    parser.add_argument("--cache-friendly", action="store_true")
     parser.add_argument("--trace-python-heap", action="store_true", help="Also track Python allocations (adds profiling overhead)")
     add_common_arguments(parser)
     args = parser.parse_args()

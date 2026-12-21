@@ -8,7 +8,7 @@ def api_groups(messages: list[dict]) -> list[list[dict]]:
     has_assistant = False
     pending: set[str] = set()
     for message in messages:
-        if message.get("projection_only"):
+        if message.get("projection_only") or message.get("kind") == "runtime_snapshot":
             # UI 聚合记录跟随对应步骤，但不构成新的模型 API 轮次。
             current.append(message)
             continue

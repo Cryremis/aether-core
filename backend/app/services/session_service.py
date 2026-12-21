@@ -171,6 +171,7 @@ class SessionService:
                 owner_user_id=payload.get("owner_user_id"), platform_id=payload.get("platform_id"),
                 external_user_id=payload.get("external_user_id"), host_name=payload.get("host_name", ""),
                 messages=payload.get("messages", []), compaction_audit=payload.get("compaction_audit", []),
+                branch_refs=payload.get("branch_refs", []),
                 allow_network=bool(payload.get("allow_network", True)), message_schema_version=version,
             )
             context_message_adapter.normalize_session(session)
@@ -366,10 +367,7 @@ class SessionService:
             baseline_root=payload.get("baseline_root", ""),
             messages=payload.get("messages", []),
             compaction_audit=payload.get("compaction_audit", []),
-            transcript=payload.get(
-                "transcript",
-                transcript_service.build_persisted_transcript(payload.get("messages", [])),
-            ),
+            branch_refs=payload.get("branch_refs", []),
             host_context=payload.get("host_context", {}),
             platform_files=payload.get("platform_files", []),
             platform_skills=payload.get("platform_skills", []),
@@ -399,9 +397,6 @@ class SessionService:
             frozen_system_messages=payload.get("frozen_system_messages", []),
             frozen_tools_hash=str(payload.get("frozen_tools_hash") or ""),
             frozen_history_prefix_hash=str(payload.get("frozen_history_prefix_hash") or ""),
-            cache_friendly_prompt_mode=payload.get("cache_friendly_prompt_mode"),
-            cache_friendly_system_messages=payload.get("cache_friendly_system_messages", []),
-            cache_friendly_tools=payload.get("cache_friendly_tools"),
             ledger_revision=int(payload.get("ledger_revision", 0)),
             message_schema_version=int(payload.get("message_schema_version", 1)),
             allow_network=bool(payload.get("allow_network", True)),
@@ -420,6 +415,7 @@ class SessionService:
         history_store.recover_attempts(session)
         # 展示历史独立于模型活动窗口；刷新或重启后也从当前分支归档重建。
         session.transcript = transcript_service.build_session_transcript(session)
+        session.transcript_revision = session.ledger_revision
         return session
 
     def reconcile_active_run_view(self, session: AgentSession) -> None:
@@ -465,7 +461,8 @@ class SessionService:
             "baseline_root": session.baseline_root,
             "messages": session.messages,
             "compaction_audit": session.compaction_audit,
-            "transcript": session.transcript,
+            "branch_refs": session.branch_refs,
+            "_branch_pending": session.branch_pending,
             "host_context": session.host_context,
             "platform_files": session.platform_files,
             "platform_skills": session.platform_skills,
@@ -488,9 +485,6 @@ class SessionService:
             "frozen_system_messages": session.frozen_system_messages,
             "frozen_tools_hash": session.frozen_tools_hash,
             "frozen_history_prefix_hash": session.frozen_history_prefix_hash,
-            "cache_friendly_prompt_mode": session.cache_friendly_prompt_mode,
-            "cache_friendly_system_messages": session.cache_friendly_system_messages,
-            "cache_friendly_tools": session.cache_friendly_tools,
             "message_schema_version": session.message_schema_version,
             "allow_network": session.allow_network,
             "disabled_capability_ids": session.disabled_capability_ids,
@@ -510,8 +504,10 @@ class SessionService:
 
         # 账本是恢复来源，磁盘 JSON 是兼容投影。版本冲突时不覆盖较新的投影。
         from app.services.context.history_store import history_store
-        ledger = {key: value for key, value in payload.items() if key != "transcript"}
-        session.ledger_revision = history_store.capture(session.session_id, ledger, expected_revision=session.ledger_revision)
+        session.ledger_revision = history_store.capture(session.session_id, payload, expected_revision=session.ledger_revision)
+        pending = payload.pop("_branch_pending", [])
+        if pending and session.branch_pending[:len(pending)] == pending:
+            del session.branch_pending[:len(pending)]
         session.checkpoint_generation = generation
         payload["ledger_revision"] = session.ledger_revision
         serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))

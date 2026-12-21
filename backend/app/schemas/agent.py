@@ -54,6 +54,7 @@ class AgentEvent(BaseModel):
         "files_snapshot",
         "runtime_created",
         "runtime_recreated",
+        "skill_injected",
         "workboard_snapshot",
         "workboard_updated",
         "elicitation_snapshot",

@@ -2307,7 +2307,7 @@ class StoreService:
         self, *, platform_ids: list[int] | None = None, query: str = "",
         sort_by: str = "last_message_at", sort_order: str = "desc",
         time_field: str = "last_message_at", time_from: str | None = None,
-        time_to: str | None = None, limit: int | None = None, offset: int = 0,
+        time_to: str | None = None, limit: int = 50, offset: int = 0,
     ) -> dict[str, Any]:
         # 审计列表仅查询元数据；关联名称一次 JOIN，避免逐条打开数据库。
         fields = {"last_message_at", "created_at", "updated_at", "message_count"}
@@ -2343,9 +2343,8 @@ class StoreService:
             sql = ("SELECT c.*, u.full_name AS owner_user_name, p.display_name AS platform_display_name"
                    + source + " LEFT JOIN platforms p ON p.platform_id = c.platform_id" + where
                    + f" ORDER BY c.{sort_by} {sort_order}, c.session_id ASC")
-            if limit is not None:
-                sql += " LIMIT ? OFFSET ?"
-                parameters.extend([limit, offset])
+            sql += " LIMIT ? OFFSET ?"
+            parameters.extend([limit, offset])
             rows = conn.execute(sql, parameters).fetchall()
         return {"items": [dict(row) for row in rows], "total": int(total), "limit": limit, "offset": offset}
 

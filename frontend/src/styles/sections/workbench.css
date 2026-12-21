@@ -32,16 +32,14 @@
 .inference-drawer__inner { min-height: 100%; padding: 22px 24px; display: grid; align-content: start; gap: 14px; }
 .inference-drawer__header { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; padding: 3px 0 8px; }
 .inference-drawer__header h2 { font-size: 23px; letter-spacing: -.02em; margin: 0; }
-.inference-drawer__header p, .inference-mode p { margin: 5px 0 0; color: var(--text-secondary); font-size: 12px; }
-.inference-mode, .inference-card, .inference-kpis > div {
+.inference-drawer__header p { margin: 5px 0 0; color: var(--text-secondary); font-size: 12px; }
+.inference-card, .inference-kpis > div {
   border: 1px solid var(--border-color);
   border-radius: 12px;
   background: var(--surface-0);
 }
-.inference-mode { padding: 13px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 9px 12px; }
-.inference-mode strong, .inference-card h3 { font-size: 13px; }
-.inference-mode__choices { display: inline-flex; gap: 3px; padding: 3px; border-radius: 9px; background: var(--surface-2); }
-.inference-mode__choices button, .inference-older, .inference-drawer__error button {
+.inference-card h3 { font-size: 13px; }
+.inference-older, .inference-drawer__error button {
   border: 0;
   border-radius: 7px;
   background: transparent;
@@ -50,11 +48,10 @@
   font-size: 12px;
   cursor: pointer;
 }
-.inference-mode__choices button[aria-pressed="true"] { color: var(--accent); background: var(--surface-0); box-shadow: var(--shadow-sm); font-weight: 600; }
-.inference-mode__choices button:disabled, .inference-older:disabled { cursor: wait; opacity: .7; }
+.inference-older:disabled { cursor: wait; opacity: .7; }
 .inference-kpis { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
 .inference-kpis > div { padding: 12px 10px; display: grid; gap: 5px; }
-.inference-kpis span, .inference-cohorts span, .inference-legend, .inference-card small { color: var(--text-secondary); font-size: 11px; }
+.inference-kpis span, .inference-legend, .inference-card small { color: var(--text-secondary); font-size: 11px; }
 .inference-kpis small { color: var(--text-secondary); font-size: 10px; }
 .inference-kpis strong { font-size: clamp(16px, 3.4vw, 24px); letter-spacing: -.025em; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .inference-card { padding: 13px 14px; }
@@ -68,9 +65,6 @@
 .inference-legend div { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
 .inference-legend b { color: var(--text-primary); font-variant-numeric: tabular-nums; }
 .inference-legend i { flex: 0 0 7px; width: 7px; height: 7px; border-radius: 50%; }
-.inference-cohorts { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-.inference-cohorts div { min-width: 0; padding: 9px; display: grid; gap: 3px; background: var(--surface-1); border-radius: 8px; }
-.inference-cohorts strong { font-size: 18px; font-variant-numeric: tabular-nums; }
 .inference-table-wrap { overflow-x: auto; }
 .inference-table { width: 100%; border-collapse: collapse; text-align: left; color: var(--text-secondary); font-size: 11px; font-variant-numeric: tabular-nums; }
 .inference-table th, .inference-table td { padding: 7px 4px; border-bottom: 1px solid var(--border-color); }

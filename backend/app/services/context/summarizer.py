@@ -58,7 +58,7 @@ class CompactionSummarizer:
         cursor = 0
         for m in messages:
             if (m.get("projection_only") or m.get("is_boundary_marker") or m.get("ephemeral")
-                    or m.get("kind") in {"context_budget", "continuation_notice", "request_runtime_state"}):
+                    or m.get("kind") in {"context_budget", "continuation_notice", "runtime_snapshot", "request_runtime_state"}):
                 continue
             record = {key: m[key] for key in ("message_id", "role", "kind", "content", "tool_call_id",
                                                "tool_calls", "tool_name", "tool_status") if m.get(key) is not None}

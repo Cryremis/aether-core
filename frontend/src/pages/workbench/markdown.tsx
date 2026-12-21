@@ -1,5 +1,5 @@
 import { memo, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
-import { marked } from "marked";
+import { marked, Marked } from "marked";
 import hljs from "highlight.js/lib/core";
 import bash from "highlight.js/lib/languages/bash";
 import css from "highlight.js/lib/languages/css";
@@ -48,7 +48,20 @@ marked.setOptions({ breaks: true, gfm: true });
 
 type MarkdownPart = { type: "html"; content: string } | { type: "code"; code: string; language: string; lineCount: number; key: string; streaming?: boolean };
 
-async function copyTextToClipboard(value: string) {
+// 注入正文只读展示，禁止加载远端图片或执行内嵌 HTML。
+const literal = (text: string) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const noticeMarkdown = new Marked({ gfm: true, breaks: true, renderer: {
+    html: token => literal(token.text),
+    image: token => literal(token.raw),
+    link: token => literal(token.raw),
+} });
+
+export const NoticeMarkdown = memo(function NoticeMarkdown({ content }: { content: string }) {
+    const html = noticeMarkdown.parse(content, { async: false });
+    return <div className="notice-document" dangerouslySetInnerHTML={{ __html: html }} />;
+});
+
+export async function copyTextToClipboard(value: string) {
     if (navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(value);
         return;

@@ -31,33 +31,6 @@ class SkillService:
     def list_for_session(self, session: AgentSession) -> list[SkillCard]:
         return [self._to_card(item) for item in self._all_skill_definitions(session)]
 
-    def build_system_prompt(self, session: AgentSession) -> str:
-        context = bounded_host_context(session.host_context or {})
-        skill_listing = self._format_skill_listing(session)
-        sandbox_paths = self._sandbox_path_map()
-        return (
-            "你是 AetherCore 的生产级工作台 Agent。\n"
-            "你运行在服务端受限沙箱中，必须优先通过工具读取文件、执行脚本、生成产物，并保持过程可追踪。\n"
-            "要求：\n"
-            "1. 默认使用中文，用户明确要求其他语言时遵循其要求。IP、URL、路径、命令与标识符必须保持原样。\n"
-            "2. 处理文件前优先使用 list、read、glob、grep 等工具确认路径和内容，不要臆测。\n"
-            "3. 如需运行命令，优先使用 sandbox_shell，并把最终可下载结果写入工作目录。\n"
-            "4. 当宿主工具可直接提供更可靠的数据时，优先调用宿主工具。\n"
-            "5. 最终回答必须简洁，说明你做了什么、产出了什么文件、还有什么风险。\n"
-            "6. 技能不是普通提示词片段。若用户任务明显匹配某个技能，必须先调用 invoke_skill 加载该技能，再继续执行任务。\n"
-            "7. 不要只提到某个技能而不调用 invoke_skill；技能加载后，严格遵循该技能中的工作流与约束。\n\n"
-            f"## 宿主信息\n宿主名称: {session.host_name or 'AetherCore'}\n"
-            f"宿主上下文: {context}\n\n"
-            "## 沙箱路径约定\n"
-            f"沙箱根目录: {sandbox_paths['root']}\n"
-            f"技能目录: {sandbox_paths['skills']}\n"
-            f"工作目录: {sandbox_paths['work']}\n"
-            f"日志目录: {sandbox_paths['logs']}\n"
-            "所有工具中的相对路径，都应当优先按沙箱根目录解析；用户上传文件和你生成的文件统一位于 `work/` 下。\n\n"
-            "## 可用技能\n"
-            f"{skill_listing}"
-        )
-
     def build_core_system_prompt(self) -> str:
         return (
             "你是 AetherCore 的生产级工作台 Agent。\n"
@@ -71,11 +44,6 @@ class SkillService:
             "6. 技能不是普通提示词片段。若用户任务明显匹配某个技能，必须先调用 invoke_skill 加载该技能，再继续执行任务。\n"
             "7. 不要只提到某个技能而不调用 invoke_skill；技能加载后，严格遵循该技能中的工作流与约束。"
         )
-
-    def build_environment_prompt(self, session: AgentSession) -> str:
-        return (f"## 宿主信息\n宿主名称: {session.host_name or 'AetherCore'}\n"
-                f"宿主上下文: {bounded_host_context(session.host_context or {})}\n\n"
-                f"{self.build_static_environment_prompt()}\n\n## 可用技能\n{self._format_skill_listing(session)}")
 
     def build_static_environment_prompt(self) -> str:
         sandbox_paths = self._sandbox_path_map()
@@ -378,10 +346,10 @@ class SkillService:
         if not items:
             return "暂无额外技能。"
         lines = []
-        for item in items:
+        for item in sorted(items, key=lambda entry: (entry["name"], entry["source"], entry["description"])):
             lines.append(
                 f"- {item['name']}: {item['description']} "
-                f"(来源: {item['source']}, 标签: {', '.join(item.get('tags', [])) or '无'})"
+                f"(来源: {item['source']}, 标签: {', '.join(sorted(item.get('tags') or [])) or '无'})"
             )
         return "\n".join(lines)
 

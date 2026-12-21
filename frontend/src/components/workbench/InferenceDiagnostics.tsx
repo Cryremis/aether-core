@@ -79,20 +79,15 @@ type DrawerProps = {
   onClose: () => void;
   onRetry: () => void;
   onLoadOlder: () => void;
-  onModeChange: (enabled: boolean) => void;
 };
 
-export function InferenceDrawer({ data, pending, error, onClose, onRetry, onLoadOlder, onModeChange }: DrawerProps) {
+export function InferenceDrawer({ data, pending, error, onClose, onRetry, onLoadOlder }: DrawerProps) {
   const { language } = useAppPreferences();
   const en = language === "en-US";
   const numbers = useNumber();
   const dialog = useRef<HTMLDialogElement>(null);
   const attempts = data?.items ?? EMPTY;
-  const sessionTotals = data?.cohorts?.reduce((total, row) => ({
-    count: total.count + row.attempts, prompt: total.prompt + row.prompt, cached: total.cached + row.cached,
-    samples: total.samples + row.ttft_samples, ttft: total.ttft + row.ttft_total, model: total.model + row.model,
-    tools: total.tools + row.tools, overhead: total.overhead + row.overhead,
-  }), { count: 0, prompt: 0, cached: 0, samples: 0, ttft: 0, model: 0, tools: 0, overhead: 0 });
+  const sessionTotals = data?.totals;
   const summary = sessionTotals ? { ...sessionTotals,
     hitRate: sessionTotals.prompt ? sessionTotals.cached / sessionTotals.prompt : null,
     avgTtft: sessionTotals.samples ? sessionTotals.ttft / sessionTotals.samples : undefined,
@@ -114,14 +109,6 @@ export function InferenceDrawer({ data, pending, error, onClose, onRetry, onLoad
     return Array.from(grouped, ([turn, items]) => ({ turn, items, ...summarizeInference(items) }));
   }, [attempts]);
   const maxPrompt = turns.reduce((maximum, turn) => Math.max(maximum, turn.prompt), 1);
-  const cohort = [false, true].map((friendly) => {
-    const full = data?.cohorts?.find((item) => item.mode === Number(friendly));
-    if (full) return { friendly, count: full.attempts, hitRate: full.prompt ? full.cached / full.prompt : null,
-      avgTtft: full.ttft_samples ? full.ttft_total / full.ttft_samples : undefined };
-    const items = attempts.filter(({ telemetry }) => telemetry.cache_friendly_prompt_mode === friendly);
-    return { friendly, count: items.length, ...summarizeInference(items) };
-  });
-
   useEffect(() => {
     const current = dialog.current;
     current?.showModal();
@@ -140,18 +127,6 @@ export function InferenceDrawer({ data, pending, error, onClose, onRetry, onLoad
           </div>
           <button type="button" className="icon-button subtle" onClick={onClose} aria-label={en ? "Close" : "关闭"}><Icons.Close /></button>
         </header>
-        <div className="inference-mode">
-          <div>
-            <strong>{en ? "Prefix cache experiment" : "前缀缓存实验"}</strong>
-            <p>{en ? "Mode applies to the next run in this conversation." : "切换后对本会话的下一次运行生效。"}</p>
-          </div>
-          <div className="inference-mode__choices" role="group" aria-label={en ? "Prompt variant" : "提示词模式"}>
-            {[false, true].map((friendly) => <button key={String(friendly)} type="button" disabled={!data || pending}
-              aria-pressed={data?.cache_friendly_prompt_mode === friendly} onClick={() => onModeChange(friendly)}>
-              {friendly ? (en ? "B · Cache-friendly" : "B · 缓存友好") : (en ? "A · Baseline" : "A · 基准")}
-            </button>)}
-          </div>
-        </div>
         {error && <p className="inference-drawer__error" role="alert">{error} <button type="button" onClick={onRetry}>{en ? "Retry" : "重试"}</button></p>}
         {!data && !error && <p className="inference-drawer__empty" role="status">{en ? "Loading diagnostics…" : "正在读取推理指标…"}</p>}
         {data && !attempts.length && <p className="inference-drawer__empty">{en ? "Metrics will appear after the first model request." : "完成一次模型请求后，这里会显示推理指标。"}</p>}
@@ -167,17 +142,9 @@ export function InferenceDrawer({ data, pending, error, onClose, onRetry, onLoad
             <div className="inference-legend">{chart.map((part) => <div key={part.key}><i data-series={part.key} /><span>{part.label}</span><b>{formatDuration(part.value)}</b></div>)}</div>
           </section>
           <section className="inference-card">
-            <h3>{en ? "A/B comparison" : "A/B 对照"}</h3>
-            <div className="inference-cohorts">{cohort.map((mode) => <div key={String(mode.friendly)}>
-              <span>{mode.friendly ? (en ? "B · Cache-friendly" : "B · 缓存友好") : (en ? "A · Baseline" : "A · 基准")}</span>
-              <strong>{formatRate(mode.hitRate)}</strong>
-              <small>{mode.count ? `${formatDuration(mode.avgTtft)} TTFT · ${en ? `${mode.count} attempts` : `${mode.count} 次请求`}` : (en ? "No attempts" : "暂无样本")}</small>
-            </div>)}</div>
-          </section>
-          <section className="inference-card">
             <h3>{en ? "Turn history" : "逐轮趋势"}</h3>
             <div className="inference-table-wrap"><table className="inference-table">
-              <thead><tr><th>{en ? "Turn" : "轮次"}</th><th>{en ? "Prompt / cached" : "输入 / 缓存"}</th><th>TTFT</th><th>{en ? "Mode" : "模式"}</th></tr></thead>
+              <thead><tr><th>{en ? "Turn" : "轮次"}</th><th>{en ? "Prompt / cached" : "输入 / 缓存"}</th><th>TTFT</th><th>{en ? "Prefix" : "前缀变化"}</th></tr></thead>
               <tbody>{turns.map((item) => <tr key={item.turn}>
                 <th scope="row">{en ? "Turn" : "第"} {item.turn}{en ? "" : " 轮"}</th>
                 <td><span>{item.reported ? `${numbers.format(item.prompt)} / ${numbers.format(item.cached)}` : "—"}</span>
@@ -186,7 +153,9 @@ export function InferenceDrawer({ data, pending, error, onClose, onRetry, onLoad
                   </div>
                 </td>
                 <td>{formatDuration(item.ttft)}</td>
-                <td>{Array.from(new Set(item.items.map(({ telemetry }) => telemetry.cache_friendly_prompt_mode ? "B" : "A"))).join(" / ")}{item.items.some(({ telemetry }) => telemetry.compaction_triggered) && <span className="inference-compact-mark">{en ? "Compacted" : "已压缩"}</span>}</td>
+                <td>{Array.from(new Set(item.items.map(({ telemetry }) => telemetry.divergence_reason)
+                  .filter((reason): reason is string => !!reason)))
+                  .map(reason => prefixReasons.get(reason)?.[en ? 1 : 0] ?? reason).join(" · ")}{item.items.some(({ telemetry }) => telemetry.compaction_triggered) && <span className="inference-compact-mark">{en ? "Compacted" : "已压缩"}</span>}</td>
               </tr>)}</tbody>
             </table></div>
             {data?.next_before && <button type="button" disabled={pending} className="inference-older" onClick={onLoadOlder}>{en ? "Load older attempts" : "加载更早的请求"}</button>}

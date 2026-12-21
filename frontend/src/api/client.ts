@@ -431,19 +431,30 @@ export type AuditConversationSummary = {
   conversation_key?: string | null;
 };
 
-export type AuditSessionMessage = {
-  role: "user" | "assistant" | "tool";
-  content: string;
-  blocks?: Array<Record<string, unknown>>;
-  timestamp?: string | null;
-};
-
 export type TranscriptAssistantBlock =
-  | { id: string; kind: "reasoning"; content: string }
-  | { id: string; kind: "content"; content: string; status: "streaming" | "done" | "aborted" }
-  | { id: string; kind: "runtime_notice"; eventType: "runtime_recreated"; title: string; detail?: string }
+  | { id: string; kind: "reasoning"; content: string; started_at?: string | null; ended_at?: string | null; status?: string }
+  | { id: string; kind: "content"; finalAnswerId?: string; content: string; status: "streaming" | "done" | "aborted" | "incomplete" }
   | { id: string; kind: "elapsed"; elapsed_ms: number }
-  | { id: string; kind: "tool"; toolName?: string; title: string; meta: string; argumentsText: string; outputText: string; liveOutputText?: string; detailAvailable?: boolean; status: "running" | "done" | "aborted" };
+  | {
+      id: string;
+      kind: "runtime_notice";
+      eventType: string;
+      summary?: string;
+      title: string;
+      detail?: string;
+    }
+  | {
+      id: string;
+      kind: "tool";
+      toolName?: string;
+      title: string;
+      meta: string;
+      argumentsText: string;
+      outputText: string;
+      liveOutputText?: string;
+      detailAvailable?: boolean;
+      status: "running" | "done" | "aborted";
+    };
 
 export type TranscriptChatMessage =
   | {
@@ -476,7 +487,7 @@ export type TranscriptChatMessage =
       timestamp?: string | null;
     };
 
-export type TimelineRerunResponse = {
+export type TimelineRerunResponse = WorkbenchTranscriptPage & {
   success: boolean;
   rerun_prompt: string;
   source_message_id: string;
@@ -532,7 +543,7 @@ export type SubagentRunSummary = {
 };
 
 export type CommittedChatMessage =
-  | { id: string; role: "user"; content: string }
+  | { id: string; role: "user"; content: string; timestamp?: string | null }
   | {
       id: string;
       role: "elicitation_response";
@@ -551,7 +562,6 @@ export type AuditConversationDetail = {
   message_count: number;
   allow_network: boolean;
   created_at: string;
-  messages: AuditSessionMessage[];
   transcript?: TranscriptChatMessage[];
   transcript_page?: { total: number; start: number; end: number; has_more: boolean };
   runtime?: WorkspaceRuntimeSummary | null;
@@ -1028,7 +1038,6 @@ export async function inspectSession<K extends "context/status" | "tools">(
 
 export type InferenceMetrics = {
   trace_id?: string;
-  cache_friendly_prompt_mode: boolean;
   divergence_reason?: string | null;
   prefix_diverged_at_index?: number | null;
   compaction_triggered?: boolean;
@@ -1060,9 +1069,8 @@ export type InferenceAttempt = {
 export type InferenceDiagnostics = {
   items: InferenceAttempt[];
   next_before: number | null;
-  cache_friendly_prompt_mode: boolean;
-  cohorts?: { mode: 0 | 1 | null; attempts: number; prompt: number; cached: number;
-    ttft_samples: number; ttft_total: number; model: number; tools: number; overhead: number }[];
+  totals?: { count: number; prompt: number; cached: number;
+    samples: number; ttft: number; model: number; tools: number; overhead: number };
 };
 
 export async function getInferenceDiagnostics(sessionId: string, before?: number, signal?: AbortSignal, includeSummary = false): Promise<InferenceDiagnostics> {
@@ -1072,16 +1080,6 @@ export async function getInferenceDiagnostics(sessionId: string, before?: number
   const response = await apiFetch(`/agent/${encodeURIComponent(sessionId)}/inference/telemetry?${query}`, { signal });
   if (!response.ok) throw new Error(await readErrorMessage(response, `HTTP ${response.status}`));
   return (await response.json()).data;
-}
-
-export async function setInferenceMode(sessionId: string, enabled: boolean): Promise<boolean> {
-  const response = await apiFetch(`/agent/${encodeURIComponent(sessionId)}/inference/mode`, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ cache_friendly_prompt_mode: enabled }),
-  });
-  if (!response.ok) throw new Error(await readErrorMessage(response, `HTTP ${response.status}`));
-  return (await response.json()).data.cache_friendly_prompt_mode;
 }
 
 export async function listCapabilities(sessionId?: string) {
@@ -1497,6 +1495,12 @@ export async function getOlderTranscript(sessionId: string, before: string, sign
 }
 
 export class TranscriptChangedError extends Error {}
+
+export async function getNoticeText(sessionId: string, eventId: string, audit: boolean): Promise<string> {
+  const response = await apiFetch(`/${audit ? "admin/conversations" : "agent/sessions"}/${encodeURIComponent(sessionId)}/notices/${encodeURIComponent(eventId)}`);
+  if (!response.ok) throw new Error(String(response.status));
+  return (await response.json()).data.text;
+}
 
 export async function getTranscriptToolDetail(sessionId: string, messageId: string, blockId: string, offset: number, signal: AbortSignal) {
   const path = `/agent/sessions/${encodeURIComponent(sessionId)}/transcript/${encodeURIComponent(messageId)}/tools/${encodeURIComponent(blockId)}`;
@@ -2111,16 +2115,16 @@ export async function rerunSessionTimeline(sessionId: string, messageId: string)
   return (await response.json()) as TimelineRerunResponse;
 }
 
-export async function editSessionTimeline(sessionId: string, messageId: string, content: string) {
+export async function editSessionTimeline(sessionId: string, messageId: string, content: string, before: string | null) {
   const response = await apiFetch(`/agent/${encodeURIComponent(sessionId)}/timeline/edit`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ message_id: messageId, content }),
+    body: JSON.stringify({ message_id: messageId, content, before }),
   });
   if (!response.ok) {
-    throw new Error(await readErrorMessage(response, `编辑并重生成失败: ${response.status}`));
+    throw new Error(await readErrorMessage(response, `编辑失败: ${response.status}`));
   }
-  return (await response.json()) as TimelineRerunResponse;
+  return (await response.json()) as { success: boolean; message_id: string; transcript_page: WorkbenchTranscriptPage["transcript_page"] };
 }
 
 export async function streamChat(

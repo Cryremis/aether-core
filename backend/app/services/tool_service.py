@@ -1165,7 +1165,7 @@ class ToolService:
                 for schema in tools if permitted(schema)]
 
     def get_context_compact_schema(self) -> dict[str, Any]:
-        """返回 Agent 主动压缩工具 schema；仅在上下文警戒区附加到请求。"""
+        """返回 Agent 主动压缩工具 schema；按运行时权限附加到请求。"""
         return self._with_timeout_parameter(self._make_schema(
             "context_compact",
             "压缩当前会话上下文。上下文接近上限时可选；若当前任务能在剩余预算内完成，也可以继续执行而不压缩。",
@@ -1201,7 +1201,7 @@ class ToolService:
                 if str(message.get("subagent_id") or "") not in destroyed
                 and (message.get("kind") != "continuation_notice" or message.get("run_id") == active.run_id)]
             state.last_heuristic_token_estimate = context_pipeline._estimate_request(
-                [*active.context_system_messages, *history], active.context_tools, runtime=self._resolve_runtime_config(session))
+                [*active.context_system_messages, *history, *active.context_tail], active.context_tools, runtime=self._resolve_runtime_config(session))
             state.last_known_token_estimate = calibrated_tokens(state.last_heuristic_token_estimate, state.token_calibration_factor)
             basis = "current_history_before_this_tool_result"
         report = context_pipeline.budget_snapshot(state, basis=basis)
@@ -1266,16 +1266,16 @@ class ToolService:
                 {"requested": True, "strategy": strategy}, control={"type": "compact_context", "strategy": strategy})
 
         conversation = store_service.get_conversation_by_session(session.session_id)
-        raw_messages = prompt_service.build_system_messages(
-            session,
-            conversation=conversation,
-            runtime_sections=[] if self._resolve_runtime_config(session).api_format != "openai-compatible" else runtime_state_service.build_runtime_context_sections(session),
+        from app.services.context import tool_surface
+        catalog = await asyncio.to_thread(self.create_catalog_snapshot, session)
+        _, direct, deferred, request_tools = tool_surface.compile_catalog(session, catalog)
+        system, state = await asyncio.to_thread(
+            prompt_service.compile_parts, session, conversation=conversation,
+            runtime_sections=[*runtime_state_service.build_runtime_context_sections(session), tool_surface.listing(direct, deferred)],
         )
-        raw_messages = [*raw_messages, *session.messages]
+        raw_messages = [*system, *session.messages, state]
         try:
-            from app.services.skill_tools import visible_schemas
             runtime = await llm_client.discover_limits(self._resolve_runtime_config(session))
-            request_tools = [*visible_schemas(session, self.list_tool_schemas(session)), self.get_context_compact_schema()]
             prepared = await context_pipeline.compact_session_async(
                 session=session,
                 llm_runtime=runtime,
@@ -1572,6 +1572,10 @@ class ToolService:
             else tool_catalog_service.snapshot(session).descriptors_by_name.get(tool_name)
         )
         if descriptor:
+            current = tool_catalog_service.snapshot(session).descriptors_by_name.get(tool_name)
+            if current != descriptor:
+                return ToolExecutionResult.failure("tool.forbidden", "工具目录已变化",
+                    code="TOOL_NOT_EXPOSED", message="请重新查询工具定义")
             business_arguments = {
                 key: value
                 for key, value in arguments.items()

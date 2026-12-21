@@ -121,7 +121,7 @@ class Retrieval:
             if row["message_count"]:
                 self.issues.add("NO_LEDGER")
             return
-        history = history_store.expand_history(sid, snapshot.get("messages", []))
+        history = history_store.read_branch(sid, snapshot.get("branch_refs", []), snapshot.get("messages", []))
         run_ids, calls = {}, {}
         for m in history:
             role = m.get("role")

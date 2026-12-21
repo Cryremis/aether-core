@@ -87,8 +87,7 @@ class HistoryStore:
                 PRIMARY KEY(session_id, attempt_id)
             );
             CREATE TABLE IF NOT EXISTS context_prefix_checkpoints (
-                session_id TEXT NOT NULL, cache_friendly INTEGER NOT NULL, snapshot TEXT NOT NULL,
-                PRIMARY KEY(session_id, cache_friendly)
+                session_id TEXT PRIMARY KEY, snapshot TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS audit_transcript_sources (
                 session_id TEXT PRIMARY KEY, snapshot_revision INTEGER NOT NULL,
@@ -107,6 +106,10 @@ class HistoryStore:
             );
         """)
         conn.execute("BEGIN IMMEDIATE")
+        if any(row[1] == "cache_friendly" for row in conn.execute("PRAGMA table_info(context_prefix_checkpoints)")):
+            # Only the last request fingerprint is disposable. Historical metrics stay in context_attempts.
+            conn.execute("DROP TABLE context_prefix_checkpoints")
+            conn.execute("CREATE TABLE context_prefix_checkpoints(session_id TEXT PRIMARY KEY, snapshot TEXT NOT NULL)")
         attempt_columns = {row[1] for row in conn.execute("PRAGMA table_info(context_attempts)")}
         if "committed" not in attempt_columns:
             conn.execute("ALTER TABLE context_attempts ADD COLUMN committed INTEGER NOT NULL DEFAULT 0")
@@ -118,7 +121,7 @@ class HistoryStore:
 
     @retry_sqlite(reconcile_commit=True)
     def capture(self, session_id: str, payload: dict[str, Any], *, expected_revision: int | None = None) -> int:
-        body = {key: value for key, value in payload.items() if key not in {"ledger_revision", "messages"}}
+        body = {key: value for key, value in payload.items() if key not in {"ledger_revision", "messages", "_branch_pending"}}
         cache_key = (store_service._db_path, session_id)
         with self._cache_lock:
             cached = self._message_versions.get(cache_key)
@@ -130,6 +133,10 @@ class HistoryStore:
         refs = []
         new_records = []
         committed_attempts = set()
+        for record in payload.get("_branch_pending", []):
+            encoded = json.dumps(record, ensure_ascii=False, sort_keys=True)
+            new_records.append((session_id, record["message_id"], hashlib.sha256(encoded.encode()).hexdigest(),
+                                self._encode_text(encoded)))
         for index, message in enumerate(payload.get("messages", [])):
             # 既有调用方会原地编辑消息。用独立副本比较，不能仅按对象身份或列表长度复用。
             message_id = message.get("message_id")
@@ -192,7 +199,7 @@ class HistoryStore:
             message_digests = [hashlib.sha256(json.dumps(message, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
                                for message in payload.get("messages", [])]
         fingerprint = hashlib.sha256(json.dumps({
-            "messages": message_digests, "compaction_audit": payload.get("compaction_audit", []),
+            "messages": message_digests, "branch": payload.get("branch_refs"), "compaction_audit": payload.get("compaction_audit", []),
             "message_schema_version": payload.get("message_schema_version", 1),
             # 相同检查点指针重新出现时，其引用的原消息可能已有更新版本。
             "archive_revision": conn.execute("SELECT MAX(seq) FROM context_records WHERE session_id=?", (session_id,)).fetchone()[0] or 0,
@@ -257,6 +264,8 @@ class HistoryStore:
                 if key in seen:
                     continue
                 message = self._decode(row["payload"])
+                if message.get("kind") == "runtime_snapshot":
+                    continue
                 if message.get("role") == "tool" and message.get("tool_name") in PRIVATE_READ_TOOLS:
                     continue
                 if (message.get("compression_meta") or {}).get("truncated") or message.get("projection_only"):
@@ -338,6 +347,53 @@ class HistoryStore:
             for table in ("audit_transcript_sources", "audit_transcript_heads", "audit_transcript_items", "audit_attempt_versions"):
                 conn.execute(f"DELETE FROM {table} WHERE session_id=?", (session_id,))
 
+    def seal_window(self, session):
+        """Pin exact message versions before signing a new window. Commit records and head together."""
+        refs = list(session.branch_refs)
+        pending = list(session.branch_pending)
+        known = {key for key, _ in refs}
+        for item in self._tail(session.session_id, refs, session.messages):
+            key = item.get("message_id")
+            if not key or key in known:
+                continue
+            known.add(key)
+            refs.append([key, message_digest(item)])
+            pending.append(copy.deepcopy(item))
+        session.branch_refs, session.branch_pending = refs, pending
+
+    def _tail(self, sid, refs, messages):
+        if not refs:
+            return self.expand_history(sid, messages)
+        known = {key for key, _ in refs}
+        return [m for m in messages if m.get("message_id") not in known
+                and not m.get("is_boundary_marker") and not m.get("is_compact_summary")
+                and m.get("kind") not in {"epoch_handoff", "epoch_checkpoint"}]
+
+    def branch(self, session):
+        return self.read_branch(session.session_id, session.branch_refs, session.messages, session.branch_pending)
+
+    @retry_sqlite
+    def read_branch(self, sid, refs, messages, pending=()):
+        head = []
+        if refs:
+            staged = {(m["message_id"], message_digest(m)): m for m in pending}
+            with store_service._connect() as conn:
+                rows = conn.execute("""
+                    SELECT r.payload FROM json_each(?) AS ref
+                    LEFT JOIN context_records AS r
+                      ON r.session_id=? AND r.message_id=json_extract(ref.value, '$[0]')
+                       AND r.digest=json_extract(ref.value, '$[1]')
+                    ORDER BY ref.key
+                """, (json.dumps(refs), sid))
+                for (key, digest), row in zip(refs, rows, strict=True):
+                    if row["payload"] is None:
+                        if (key, digest) not in staged:
+                            raise RuntimeError("分支引用的历史消息版本缺失")
+                        head.append(staged[key, digest])
+                    else:
+                        head.append(self._decode(row["payload"]))
+        return head + self._tail(sid, refs, messages)
+
     @retry_sqlite
     def expand_history(self, session_id: str, messages: list[dict]) -> list[dict]:
         """仅展开当前分支检查点可达的来源，不复活编辑/重跑已丢弃的分支。"""
@@ -382,21 +438,21 @@ class HistoryStore:
 
     @retry_sqlite
     def start_attempt(self, session_id: str, attempt_id: str, manifest: dict, *,
-                      prefix: dict | None = None, cache_friendly: bool = False) -> dict:
+                      prefix: dict | None = None) -> dict:
         from app.services.context.inference_telemetry import compare_prefix
 
         telemetry: dict = {}
         with store_service._connect(independent=True) as conn:
             if prefix is not None:
                 conn.execute("BEGIN IMMEDIATE")
-                row = conn.execute("SELECT snapshot FROM context_prefix_checkpoints WHERE session_id=? AND cache_friendly=?",
-                                   (session_id, cache_friendly)).fetchone()
+                row = conn.execute("SELECT snapshot FROM context_prefix_checkpoints WHERE session_id=?",
+                                   (session_id,)).fetchone()
                 telemetry = {**compare_prefix(json.loads(row["snapshot"]) if row else None, prefix),
-                             "cache_friendly_prompt_mode": cache_friendly, "trace_id": manifest.get("trace_id")}
+                             "trace_id": manifest.get("trace_id")}
                 conn.execute("""
-                    INSERT INTO context_prefix_checkpoints(session_id,cache_friendly,snapshot) VALUES(?,?,?)
-                    ON CONFLICT(session_id,cache_friendly) DO UPDATE SET snapshot=excluded.snapshot
-                """, (session_id, cache_friendly, json.dumps(prefix, separators=(",", ":"))))
+                    INSERT INTO context_prefix_checkpoints(session_id,snapshot) VALUES(?,?)
+                    ON CONFLICT(session_id) DO UPDATE SET snapshot=excluded.snapshot
+                """, (session_id, json.dumps(prefix, separators=(",", ":"))))
             conn.execute("INSERT INTO context_attempts(session_id,attempt_id,manifest,telemetry) VALUES(?,?,?,?)",
                          (session_id, attempt_id, json.dumps(manifest, ensure_ascii=False), json.dumps(telemetry)))
         return telemetry
@@ -422,21 +478,18 @@ class HistoryStore:
         return {"items": items, "next_before": items[-1]["cursor"] if len(rows) > limit else None}
 
     @retry_sqlite
-    def inference_summary(self, session_id: str) -> list[dict]:
+    def inference_summary(self, session_id: str) -> dict:
         with store_service._connect() as conn:
-            rows = conn.execute("""
-                SELECT json_extract(telemetry,'$.cache_friendly_prompt_mode') AS mode,
-                       COUNT(*) AS attempts, COUNT(json_extract(telemetry,'$.ttft_ms')) AS ttft_samples,
-                       TOTAL(json_extract(telemetry,'$.ttft_ms')) AS ttft_total,
+            return dict(conn.execute("""
+                SELECT COUNT(*) AS count, COUNT(json_extract(telemetry,'$.ttft_ms')) AS samples,
+                       TOTAL(json_extract(telemetry,'$.ttft_ms')) AS ttft,
                        CAST(TOTAL(json_extract(telemetry,'$.prompt_tokens')) AS INTEGER) AS prompt,
                        CAST(TOTAL(json_extract(telemetry,'$.cached_tokens')) AS INTEGER) AS cached,
                        TOTAL(json_extract(telemetry,'$.llm_e2e_ms')) AS model,
                        TOTAL(json_extract(telemetry,'$.tool_exec_ms')) AS tools,
                        TOTAL(json_extract(telemetry,'$.queue_db_overhead_ms')) AS overhead
                 FROM context_attempts WHERE session_id=? AND telemetry != '{}'
-                GROUP BY mode
-            """, (session_id,)).fetchall()
-        return [dict(row) for row in rows]
+            """, (session_id,)).fetchone())
 
     @retry_sqlite
     def restore_reasoning(self, session, config) -> bool:

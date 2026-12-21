@@ -188,7 +188,7 @@ export function AuditBrowser({ platformId }: { platformId?: number }) {
               <button type="button" disabled={messageBefore === undefined} onClick={() => setMessageBefore(undefined)}>回到最新</button>
             </div>
             <div ref={timelineRef} className="audit-browser__timeline">
-              <ChatTimeline key={`${detail.session_id}-${messagePage?.start}`} loading={false} messages={messages} actionsDisabled={true} showMessageTimestamps={true} />
+              <ChatTimeline auditSessionId={detail.session_id} key={`${detail.session_id}-${messagePage?.start}`} loading={false} messages={messages} actionsDisabled={true} showMessageTimestamps={true} />
             </div>
           </> : null}
         </div>

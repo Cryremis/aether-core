@@ -148,7 +148,7 @@ def test_abort_interrupts_model_wait_settles_workboard_and_allows_next_message(t
         entered, closed = asyncio.Event(), asyncio.Event()
         async def model(*args, **kwargs):
             messages = args[1]
-            if next(m["content"] for m in reversed(messages) if m["role"] == "user") == "继续":
+            if next(m["content"] for m in reversed(messages) if m["role"] == "user" and not m["content"].startswith("[当前运行状态")) == "继续":
                 yield {"choices": [{"delta": {"content": "可以继续"}, "finish_reason": "stop"}]}
                 return
             try:
@@ -263,7 +263,7 @@ def test_abort_during_host_tool_reclaims_waiters_and_allows_next_message(tmp_pat
         initial_tasks = asyncio.all_tasks()
 
         async def model(*args, **kwargs):
-            if next(m["content"] for m in reversed(args[1]) if m["role"] == "user") == "继续":
+            if next(m["content"] for m in reversed(args[1]) if m["role"] == "user" and not m["content"].startswith("[当前运行状态")) == "继续":
                 yield {"choices": [{"delta": {"content": "可以继续"}, "finish_reason": "stop"}]}
             else:
                 yield {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call-host",

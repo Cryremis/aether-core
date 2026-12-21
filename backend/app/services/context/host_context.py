@@ -7,10 +7,13 @@ import json
 PRIVATE_KEYS = {"auth", "authorization", "apikey", "accesstoken", "refreshtoken", "token", "password", "secret", "clientsecret", "hostsecret"}
 
 
+TRANSPORT_KEYS = {"traceid", "spanid", "requestid", "bindtimestamp"}
+
+
 def public_host_context(value):
     if isinstance(value, dict):
-        return {key: public_host_context(item) for key, item in value.items()
-                if str(key).casefold().replace("_", "").replace("-", "") not in PRIVATE_KEYS}
+        return {key: public_host_context(item) for key, item in sorted(value.items())
+                if str(key).casefold().replace("_", "").replace("-", "") not in (PRIVATE_KEYS | TRANSPORT_KEYS)}
     if isinstance(value, list):
         return [public_host_context(item) for item in value]
     return value

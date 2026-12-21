@@ -5,7 +5,7 @@ from dataclasses import replace
 import pytest
 
 from app.core.config import settings
-from app.runtime.engine import agent_engine
+from app.services.context.tool_surface import budget_tools
 from app.services.context.epoch import rebase_context
 from app.services.context.message_adapter import context_message_adapter as adapter
 from app.services.context.runtime_types import ContextIntegrityError
@@ -26,7 +26,7 @@ def test_default_budget_is_runtime_only(monkeypatch):
     schemas = tool_service.list_tool_schemas(session)
     assert "get_context_remaining" not in {s["function"]["name"] for s in schemas}
     cached = [tool_service.get_context_compact_schema(), {"function": {"name": "get_context_remaining"}}]
-    assert agent_engine._tools_for_context_budget(session, cached) == []
+    assert budget_tools(session, cached) == []
     for tool in cached:
         result = asyncio.run(tool_service.execute(session, tool["function"]["name"], {}))
         assert result.status != "success"

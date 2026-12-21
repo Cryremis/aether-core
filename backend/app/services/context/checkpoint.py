@@ -80,7 +80,7 @@ def history_for_summary(messages: list[dict]) -> list[dict]:
     """交接需要看到用户与助手的完整往来，保留的用户消息也为归纳提供语境。"""
     return [m for group in api_groups(messages) for m in group
             if not m.get("is_boundary_marker") and not m.get("projection_only")
-            and m.get("role") != "system" and m.get("kind") != "context_budget"]
+            and m.get("role") != "system" and m.get("kind") not in {"context_budget", "runtime_snapshot"}]
 
 
 def restore_latest_exchange(history: list[dict], candidate: list[dict], estimate: Callable, budget: int) -> list[dict]:

@@ -219,11 +219,6 @@ class ContextMessageAdapter:
     def strip_runtime_metadata(self, message: dict[str, Any]) -> dict[str, Any]:
         allowed = {"role", "content", "tool_calls", "tool_call_id", "name", "reasoning_content", "provider_payload"}
         api_message = {key: copy.deepcopy(value) for key, value in message.items() if key in allowed}
-        api_message.pop("blocks", None)
-        api_message.pop("visible_in_transcript", None)
-        api_message.pop("is_boundary_marker", None)
-        api_message.pop("is_compact_summary", None)
-        api_message.pop("tool_name", None)
         if api_message.get("role") == "assistant" and not api_message.get("content") and not api_message.get("tool_calls"):
             api_message["content"] = ""
         return api_message

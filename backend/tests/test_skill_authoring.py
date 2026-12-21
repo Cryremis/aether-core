@@ -1,7 +1,6 @@
 import asyncio
 import io
 import zipfile
-from pathlib import Path
 
 import pytest
 
@@ -181,7 +180,9 @@ def test_engine_loads_tools_on_next_round_with_static_catalog(session, monkeypat
     asyncio.run(run())
     assert len(observed) == 2
     assert "skill_init" not in observed[0]
-    assert "skill_init" in observed[1]
+    assert observed[0] == observed[1]
+    assert "call_tool" in observed[1]
+    assert "skill_init" in session.loaded_skill_tools
 
 
 def test_user_skill_resources_are_available_inside_sandbox(session):

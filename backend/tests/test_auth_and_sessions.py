@@ -1408,7 +1408,7 @@ def test_platform_admin_can_audit_managed_platform_conversations(tmp_path):
 
     listing = client.get("/api/v1/admin/conversations", headers=headers)
     assert listing.status_code == 200
-    items = listing.json()["data"]
+    items = listing.json()["data"]["items"]
     assert [item["session_id"] for item in items] == [managed_session.session_id]
     assert items[0]["external_user_name"] == "User A"
 
@@ -1417,7 +1417,7 @@ def test_platform_admin_can_audit_managed_platform_conversations(tmp_path):
     detail_payload = detail.json()["data"]
     assert detail_payload["message_count"] == 2
     assert detail_payload["audit"]["platform_display_name"] == "Audit Hub"
-    assert detail_payload["messages"][0]["content"] == "hello"
+    assert detail_payload["transcript"][0]["content"] == "hello"
 
     forbidden = client.get(f"/api/v1/admin/conversations/{unmanaged_session.session_id}", headers=headers)
     assert forbidden.status_code == 403

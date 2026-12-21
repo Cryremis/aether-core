@@ -1,3 +1,4 @@
+import { applyTimeline, fromTranscriptMessages } from "./workbench/transcript";
 import { samplingFromForm, loadAdvancedSampling } from "../api/llmOptions";
 // frontend/src/pages/WorkbenchPage.tsx
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
@@ -113,70 +114,6 @@ function randomIdSegment() {
   return Math.random().toString(36).slice(2, 8);
 }
 
-function buildSystemEventMessage(
-  eventType: Extract<ChatMessage, { role: "system_event" }>["eventType"],
-  payload: Record<string, unknown>,
-): Extract<ChatMessage, { role: "system_event" }> {
-  const reason = typeof payload.reason === "string" ? payload.reason : "";
-  const titleByType: Record<Extract<ChatMessage, { role: "system_event" }>["eventType"], string> = {
-    runtime_created: "沙箱已创建",
-    runtime_recreated: "沙箱已重建",
-    context_compacted: "上下文已压缩",
-    context_recovered: "上下文已恢复",
-    context_warning: "上下文接近上限",
-    context_blocked: "上下文已阻塞",
-  };
-  let detail = reason ? `原因: ${reason}` : undefined;
-  if (eventType === "context_compacted") {
-    const before = Number(payload.tokens_before ?? 0);
-    const after = Number(payload.tokens_after ?? 0);
-    detail = `输入估算 ${before.toLocaleString("en-US")} → ${after.toLocaleString("en-US")} tokens`;
-  }
-  return {
-    id: typeof payload.compaction_id === "string" ? payload.compaction_id
-      : `system-event-${eventType}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-    role: "system_event",
-    title: titleByType[eventType],
-    detail,
-    eventType,
-    timestamp: typeof payload.timestamp === "string" ? payload.timestamp : undefined,
-  };
-}
-
-function fromTranscriptMessages(items: TranscriptChatMessage[]): TranscriptMessage[] {
-  return items.map((item, index) =>
-    item.role === "system_event" ? { ...item } : item.role === "assistant"
-      ? {
-          id: item.id || `history-assistant-${index}`,
-          role: "assistant",
-          blocks: (item.blocks ?? []).filter((b) => b.kind !== "elapsed").length
-            ? ((item.blocks ?? []).filter((b) => b.kind !== "elapsed") as AssistantBlock[])
-            : [{ id: `history-content-${index}`, kind: "content", content: "", status: "done" }],
-          elapsedMs: item.elapsedMs ?? null,
-          streaming: false,
-          runId: item.runId,
-          responseStartedAt: item.responseStartedAt ? Date.parse(item.responseStartedAt) : undefined,
-          timestamp: item.timestamp,
-        }
-      : item.role === "elicitation_response"
-        ? {
-            id: item.id || `history-elicitation-response-${index}`,
-            role: "elicitation_response",
-            request_id: item.request_id,
-            title: item.title,
-            summary: item.summary,
-            answers: item.answers,
-            timestamp: item.timestamp,
-          }
-        : {
-            id: item.id || `history-user-${index}`,
-            role: "user",
-            content: item.content,
-            timestamp: item.timestamp,
-          },
-  );
-}
-
 function fromCommittedMessage(item: CommittedChatMessage): Extract<TranscriptMessage, { role: "user" | "elicitation_response" }> {
   if (item.role === "elicitation_response") {
     return {
@@ -192,28 +129,8 @@ function fromCommittedMessage(item: CommittedChatMessage): Extract<TranscriptMes
     id: item.id,
     role: "user",
     content: item.content,
+    timestamp: item.timestamp,
   };
-}
-
-function buildRuntimeNoticeBlock(payload: Record<string, unknown>): AssistantBlock {
-  const reason = typeof payload.reason === "string" ? payload.reason : "";
-  return {
-    id: `runtime-notice-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-    kind: "runtime_notice",
-    eventType: "runtime_recreated",
-    title: "沙箱已重建",
-    detail: reason || undefined,
-  };
-}
-
-function stringifyStructured(value: unknown): string {
-  if (value === null || value === undefined) return "";
-  if (typeof value === "string") return value;
-  try {
-    return JSON.stringify(value, null, 2);
-  } catch {
-    return String(value);
-  }
 }
 
 function getOpenWorkItemCount(workboard: WorkboardState | null): number {
@@ -260,24 +177,6 @@ function insertTranscriptMessageBeforeAssistant(
     ...withoutExisting.slice(assistantIndex),
   ];
 }
-
-function trimTranscriptForRerun(
-  current: TranscriptMessage[],
-  anchorMessageId: string,
-  editedContent?: string,
-): TranscriptMessage[] {
-  const anchorIndex = current.findIndex((item) => item.id === anchorMessageId);
-  if (anchorIndex < 0) {
-    return current;
-  }
-  return current.slice(0, anchorIndex + 1).map((item, index) => {
-    if (index !== anchorIndex || item.role !== "user" || editedContent === undefined) {
-      return item;
-    }
-    return { ...item, content: editedContent };
-  });
-}
-
 
 type LiveRunRef = { current: { runId: string; assistantId: string } | null };
 
@@ -999,9 +898,7 @@ window.addEventListener("resize", handleResize);
         }
         const snapshotBlocks = [...(activeRun.assistant.blocks ?? [])] as AssistantBlock[];
         const currentContent = [...snapshotBlocks].reverse().find((block) => block.kind === "content");
-        const currentReasoning = [...snapshotBlocks].reverse().find((block) => block.kind === "reasoning");
         const reconnectRefs = {
-          activeReasoningId: { value: currentReasoning?.id ?? "" },
           activeContentId: { value: currentContent?.id ?? "" },
           activeContentText: { value: currentContent?.kind === "content" ? currentContent.content : "" },
         };
@@ -1132,49 +1029,6 @@ window.addEventListener("resize", handleResize);
 
 const composerDisabled = loading || !(sessionId || localSessionId || isNewSession) || Boolean(pendingElicitationRequest?.blocking);
 
-  const appendAssistantBlock = (messageId: string, block: AssistantBlock) => {
-    transcriptStore.patch(messageId, (item) => item.role === "assistant" ? { ...item, blocks: [...item.blocks, block] } : item);
-  };
-
-  const appendSystemEvent = (eventType: Extract<TranscriptMessage, { role: "system_event" }>["eventType"],
-    payload: Record<string, unknown>, assistantId: string) => {
-    const row = buildSystemEventMessage(eventType, payload);
-    setTranscriptMessages((current) => eventType === "context_compacted" || eventType === "context_recovered"
-      ? insertTranscriptMessageBeforeAssistant(current, row, assistantId) : appendTranscriptMessage(current, row));
-  };
-
-  const appendAssistantRuntimeNotice = (messageId: string, payload: Record<string, unknown>) => {
-    setTranscriptMessages((current) =>
-      current.map((item) =>
-        item.id === messageId && item.role === "assistant"
-          ? { ...item, blocks: [...item.blocks, buildRuntimeNoticeBlock(payload)] }
-          : item,
-      ),
-    );
-  };
-
-  const updateAssistantBlock = (messageId: string, blockId: string, updater: (block: AssistantBlock) => AssistantBlock, defer = false) => {
-    transcriptStore.patch(messageId, (item) => item.role === "assistant"
-      ? { ...item, blocks: item.blocks.map((block) => block.id === blockId ? updater(block) : block) } : item, defer);
-  };
-
-  const upsertAssistantBlock = (messageId: string, blockId: string, createBlock: () => AssistantBlock,
-    updater: (block: AssistantBlock) => AssistantBlock, defer = false) => {
-    transcriptStore.patch(messageId, (item) => {
-        if (item.role !== "assistant") return item;
-        let found = false;
-        const nextBlocks = item.blocks.map((block) => {
-          if (block.id !== blockId) return block;
-          found = true;
-          return updater(block);
-        });
-        return {
-          ...item,
-          blocks: found ? nextBlocks : [...nextBlocks, createBlock()],
-        };
-      }, defer);
-  };
-
   const upsertAssistantMessage = (
     messageId: string,
     updater: (message: Extract<TranscriptMessage, { role: "assistant" }> | null) => Extract<TranscriptMessage, { role: "assistant" }>,
@@ -1221,41 +1075,12 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
     }));
   };
 
-  const settleAssistantBlocksAborted = (messageId: string, partialContent?: string) => {
-    setTranscriptMessages((current) =>
-      current.map((item) => {
-        if (item.id !== messageId || item.role !== "assistant") return item;
-        return {
-          ...item,
-          blocks: item.blocks.map((block) => {
-            if (block.kind === "tool" && block.status === "running") {
-              return {
-                ...block,
-                status: "aborted",
-                outputText: block.outputText || JSON.stringify({ summary: "工具执行已停止", aborted: true }, null, 2),
-              };
-            }
-            if (block.kind === "content" && block.status === "streaming") {
-              return {
-                ...block,
-                content: partialContent && partialContent.length > 0 ? partialContent : block.content,
-                status: "aborted",
-              };
-            }
-            return block;
-          }),
-        };
-      }),
-    );
-  };
-
   const eventCursorsRef = useRef(new Map<string, number>());
 
   const buildEventProcessor = (
     assistantId: string,
     effectiveSessionId: string,
     refs: {
-      activeReasoningId: { value: string | null };
       activeContentId: { value: string | null };
       activeContentText: { value: string };
       wasAborted?: { value: boolean };
@@ -1281,6 +1106,23 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
         transcriptStore.flush();
       }
       const payload = (event.payload ?? {}) as Record<string, unknown>;
+      if (Array.isArray(payload.timeline) && !payload.historical_pause) {
+        const changes = payload.timeline;
+        const boundary = changes.find(change => change.seal);
+        if (boundary) {
+          setTranscriptMessages(current => current.flatMap((item): TranscriptMessage[] =>
+            item.id === assistantId && item.role === "assistant" ? [
+              { ...item, id: boundary.seal, streaming: false, runId: undefined },
+              { ...item, blocks: [], responseStartedAt: undefined },
+            ] : [item]));
+          refs.activeContentId.value = null;
+          refs.activeContentText.value = "";
+        } else {
+          transcriptStore.patch(assistantId, (item) => item.role === "assistant"
+            ? { ...item, blocks: applyTimeline(item.blocks, changes) } : item,
+            eventType.endsWith("_delta"));
+        }
+      }
       if (eventType === "transport_status") {
         setConnectionNotice(payload.state === "reconnecting" ? "连接暂时中断，正在重新连接并恢复进度…" : "");
         return;
@@ -1400,12 +1242,6 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
         const partial = String(payload.partial_content ?? "");
         refs.wasAborted && (refs.wasAborted.value = true);
         refs.partialContent && (refs.partialContent.value = partial);
-        if (partial && refs.activeContentId.value) {
-          updateAssistantBlock(assistantId, refs.activeContentId.value, (block) =>
-            block.kind === "content" ? { ...block, content: partial, status: "aborted" } : block,
-          );
-        }
-        settleAssistantBlocksAborted(assistantId, partial);
         return;
       }
 
@@ -1490,201 +1326,31 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
         }));
       }
 
-      if (eventType === "runtime_recreated") {
-        appendAssistantRuntimeNotice(assistantId, payload);
-        return;
-      }
-
-      if (eventType === "runtime_created") {
-        return;
-      }
-
-      if (
-        eventType === "context_compacted" ||
-        eventType === "context_recovered" ||
-        eventType === "context_blocked"
-      ) {
-        appendSystemEvent(eventType as Extract<ChatMessage, { role: "system_event" }>["eventType"], payload, assistantId);
-      }
-
-      if (eventType === "reasoning_delta") {
-        if (typeof payload.part_id === "string" && refs.activeReasoningId.value !== payload.part_id) refs.activeReasoningId.value = "";
-        if (!refs.activeReasoningId.value) {
-          refs.activeReasoningId.value = String(payload.part_id ?? `reasoning-${Date.now()}`);
-          appendAssistantBlock(assistantId, {
-            id: refs.activeReasoningId.value,
-            kind: "reasoning",
-            content: String(payload.delta ?? ""),
-            started_at: new Date().toISOString(),
-          });
-        } else {
-          updateAssistantBlock(assistantId, refs.activeReasoningId.value, (block) =>
-            block.kind === "reasoning" ? { ...block, content: `${block.content}${String(payload.delta ?? "")}` } : block,
-            true,
-          );
-        }
-        return;
-      }
-
-      if (eventType === "content_delta") {
-        if (typeof payload.part_id === "string" && refs.activeContentId.value !== payload.part_id) {
-          refs.activeContentId.value = "";
+      if (eventType === "content_delta" || eventType === "content_completed") {
+        const partId = String(payload.part_id ?? event.part_id ?? "");
+        if (refs.activeContentId.value !== partId) {
           refs.activeContentText.value = "";
+          refs.activeContentId.value = partId;
         }
         refs.activeContentText.value += String(payload.delta ?? "");
-        if (!refs.activeContentId.value) {
-          if (refs.activeReasoningId.value) {
-            const endedAt = new Date().toISOString();
-            updateAssistantBlock(assistantId, refs.activeReasoningId.value, (block) =>
-              block.kind === "reasoning" ? { ...block, ended_at: endedAt, status: "completed" } : block,
-            );
-            refs.activeReasoningId.value = null;
-          }
-          refs.activeContentId.value = String(payload.part_id ?? `content-${Date.now()}`);
-          appendAssistantBlock(assistantId, {
-            id: refs.activeContentId.value,
-            kind: "content",
-            content: refs.activeContentText.value,
-            status: "streaming",
-          });
-        } else {
-          updateAssistantBlock(assistantId, refs.activeContentId.value, (block) =>
-            block.kind === "content" ? { ...block, content: refs.activeContentText.value, status: "streaming" } : block,
-            true,
-          );
-        }
         onAssistantPreview?.({
-          sessionId: effectiveSessionId,
-          messageId: assistantId,
-          contentId: refs.activeContentId.value,
+          sessionId: effectiveSessionId, messageId: assistantId, contentId: partId,
           content: refs.activeContentText.value,
-          status: "streaming",
+          status: eventType === "content_delta" ? "streaming" : payload.status === "incomplete" ? "incomplete" : "completed",
           ...previewMetadata,
         });
         return;
       }
 
-      if (eventType === "content_completed") {
-        if (refs.activeContentId.value && refs.activeContentText.value) {
-          updateAssistantBlock(assistantId, refs.activeContentId.value, (block) =>
-            block.kind === "content" ? { ...block, content: refs.activeContentText.value, status: payload.status === "incomplete" ? "incomplete" : "done" } : block,
-          );
-          onAssistantPreview?.({
-            sessionId: effectiveSessionId,
-            messageId: assistantId,
-            contentId: refs.activeContentId.value,
-            content: refs.activeContentText.value,
-            status: payload.status === "incomplete" ? "incomplete" : "completed",
-            ...previewMetadata,
-          });
-        }
-        if (refs.activeReasoningId.value) {
-          const endedAt = new Date().toISOString();
-          updateAssistantBlock(assistantId, refs.activeReasoningId.value, (block) =>
-            block.kind === "reasoning" ? { ...block, ended_at: endedAt, status: "completed" } : block,
-          );
-        }
-        refs.activeReasoningId.value = "";
-        return;
-      }
-
-      if (payload.tool_name === "suggest_memory" && ["tool_started", "tool_finished"].includes(eventType)) return;
-      if (eventType === "tool_started") {
+      if (eventType === "tool_started" || eventType === "tool_finished") {
+        if (payload.tool_name === "suggest_memory") return;
         notifyHost("aethercore:tool-status", {
           session_id: effectiveSessionId,
           run_id: activeLiveRunRef.current?.runId ?? "",
           tool_call_id: String(payload.id ?? ""),
           tool_name: String(payload.tool_name ?? ""),
-          status: "started",
+          status: eventType === "tool_started" ? "started" : "finished",
         });
-        if (refs.activeReasoningId.value) {
-          const endedAt = new Date().toISOString();
-          updateAssistantBlock(assistantId, refs.activeReasoningId.value, (block) =>
-            block.kind === "reasoning" ? { ...block, ended_at: endedAt, status: "completed" } : block,
-          );
-        }
-        refs.activeReasoningId.value = "";
-        refs.activeContentId.value = "";
-        refs.activeContentText.value = "";
-        const displayPayload = (payload.tool_display ?? {}) as Record<string, unknown>;
-        const toolName = String(payload.tool_name ?? "tool");
-        appendAssistantBlock(assistantId, {
-          id: String(payload.id ?? `tool-${Date.now()}`),
-          kind: "tool",
-          title: typeof displayPayload.title === "string" && displayPayload.title.trim() ? displayPayload.title : toolName,
-          toolName,
-          meta: typeof displayPayload.meta === "string" ? displayPayload.meta : "tool",
-          argumentsText: stringifyStructured(payload.input ?? {}),
-          outputText: "",
-          liveOutputText: "",
-          status: "running",
-        });
-        return;
-      }
-
-      if (eventType === "tool_output_delta") {
-        const toolId = String(payload.id ?? "");
-        if (!toolId) return;
-        upsertAssistantBlock(
-          assistantId,
-          toolId,
-          () => ({
-            id: toolId,
-            kind: "tool",
-            title: "运行命令",
-            meta: "",
-            argumentsText: "",
-            outputText: "",
-            liveOutputText: String(payload.text ?? ""),
-            status: "running",
-          }),
-          (block) =>
-            block.kind === "tool"
-              ? {
-                  ...block,
-                  liveOutputText: `${block.liveOutputText ?? ""}${String(payload.text ?? "")}`.slice(-65_536),
-                  status: "running",
-                }
-              : block,
-          true,
-        );
-        return;
-      }
-
-      if (eventType === "tool_finished") {
-        notifyHost("aethercore:tool-status", {
-          session_id: effectiveSessionId,
-          run_id: activeLiveRunRef.current?.runId ?? "",
-          tool_call_id: String(payload.id ?? ""),
-          tool_name: String(payload.tool_name ?? ""),
-          status: "finished",
-        });
-        const output = typeof payload.output === "string" ? payload.output : "";
-        const structuredResult = payload.result as { status?: string } | undefined;
-        const toolId = String(payload.id ?? "");
-        upsertAssistantBlock(
-          assistantId,
-          toolId,
-          () => ({
-            id: toolId || `tool-${Date.now()}`,
-            kind: "tool",
-            title: "运行命令",
-            meta: "",
-            argumentsText: "",
-            outputText: output,
-            liveOutputText: undefined,
-            status: structuredResult?.status === "aborted" ? "aborted" : "done",
-          }),
-          (block) =>
-            block.kind === "tool"
-              ? {
-                  ...block,
-                  outputText: output,
-                  liveOutputText: undefined,
-                  status: structuredResult?.status === "aborted" ? "aborted" : "done",
-                }
-              : block,
-        );
         return;
       }
 
@@ -1696,7 +1362,6 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
         const retryReason = String(payload.reason ?? "transport");
         refs.activeContentText.value = "";
         refs.activeContentId.value = null;
-        refs.activeReasoningId.value = null;
         const retryLabel = retryReason === "upstream_status" ? "模型服务暂时不可用" : "网络中断";
         setConnectionNotice(`${retryLabel}，第 ${attempt} 次重连中（${delay}秒）…`);
         return;
@@ -1721,20 +1386,15 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
         setConnectionNotice(payload.subtype === "timeout" ? "提问等待超时，可以发送新消息继续。" : "");
         const elapsedMs = Number(payload.elapsed_ms ?? 0);
         const completionSubtype = String(payload.subtype ?? "");
-        const now = new Date().toISOString();
         setTranscriptMessages((current) =>
           current.map((item) =>
             item.id === assistantId && item.role === "assistant"
               ? {
                   ...item,
+                  timestamp: typeof event.timestamp === "string" ? event.timestamp : new Date().toISOString(),
                   elapsedMs: elapsedMs > 0 ? elapsedMs : item.elapsedMs,
                   streaming: false,
                   responseStartedAt: item.responseStartedAt,
-                  blocks: item.blocks?.map((block) =>
-                    block.kind === "reasoning" && !block.ended_at
-                      ? { ...block, ended_at: now, status: "completed" }
-                      : block
-                  ),
                 }
               : item,
           ),
@@ -1763,15 +1423,6 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
         setConnectionNotice("");
         const message = MODEL_FAILURE_MESSAGES[String(payload.error_code ?? "")]
           ?? "当前服务暂时无法完成请求，已保留已有进度，请稍后继续。";
-        appendAssistantBlock(assistantId, {
-          id: `tool-error-${Date.now()}`,
-          kind: "tool",
-          title: "执行错误",
-          meta: "error",
-          argumentsText: "",
-          outputText: message,
-          status: "done",
-        });
         setError(message);
       }
     };
@@ -1866,7 +1517,6 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
       responseStartedAt: undefined,
     }));
 
-    let activeReasoningId = "";
     let activeContentId = "";
     let activeContentText = "";
     let wasAborted = false;
@@ -1874,14 +1524,6 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
     let streamEndedWithError = false;
     let streamDisconnected = false;
     const eventRefs = {
-      activeReasoningId: {
-        get value() {
-          return activeReasoningId;
-        },
-        set value(value: string) {
-          activeReasoningId = value;
-        },
-      },
       activeContentId: {
         get value() {
           return activeContentId;
@@ -1998,27 +1640,28 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
     }
   };
 
-  const rerunFromTimeline = async (messageId: string, promptOverride?: string) => {
+  const acceptTimelinePage = (page: WorkbenchTranscriptPage["transcript_page"]) => {
+    olderPageRequest.current?.abort();
+    olderPageRequest.current = null;
+    setLoadingOlder(false);
+    setOlderError("");
+    transcriptPageRef.current = page;
+    setOlderCursor(page.next_cursor);
+  };
+
+  const rerunFromTimeline = async (messageId: string) => {
     const effectiveSessionId = sessionId || localSessionId;
     if (!effectiveSessionId || isStreamingRef.current) return;
-    const previousTranscript = transcriptStore.read();
 
     setBusy(true);
     setError("");
     scrollToLatestRef.current?.();
 
-    if (promptOverride !== undefined) {
-      setTranscriptMessages((current) => trimTranscriptForRerun(current, messageId, promptOverride));
-    }
-
     try {
-      const rerunResult = promptOverride === undefined
-        ? await rerunSessionTimeline(effectiveSessionId, messageId)
-        : await editSessionTimeline(effectiveSessionId, messageId, promptOverride);
-
-      setTranscriptMessages((current) =>
-        trimTranscriptForRerun(current, rerunResult.anchor_message_id, promptOverride),
-      );
+      const rerunResult = await rerunSessionTimeline(effectiveSessionId, messageId);
+      if (activeViewSessionIdRef.current !== effectiveSessionId) return;
+      acceptTimelinePage(rerunResult.transcript_page);
+      setTranscriptMessages(fromTranscriptMessages(rerunResult.transcript));
 
       const assistantId = `assistant-rerun-${Date.now()}`;
       const roundStartTime = Date.now();
@@ -2036,20 +1679,11 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
         responseStartedAt: undefined,
       }));
 
-      let activeReasoningId = "";
       let activeContentId = "";
       let activeContentText = "";
       let wasAborted = false;
       let partialContent = "";
       const eventRefs = {
-        activeReasoningId: {
-          get value() {
-            return activeReasoningId;
-          },
-          set value(value: string) {
-            activeReasoningId = value;
-          },
-        },
         activeContentId: {
           get value() {
             return activeContentId;
@@ -2119,9 +1753,7 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
         void onSessionRefresh?.(effectiveSessionId);
       }
     } catch (err) {
-      if (promptOverride !== undefined) {
-        setTranscriptMessages(previousTranscript);
-      }
+      requestSessionReload(effectiveSessionId);
       setError(err instanceof Error ? err.message : "重跑失败");
     } finally {
       setBusy(false);
@@ -2149,12 +1781,29 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
     await rerunFromTimeline(messageId);
   };
 
-const handleEditUserMessage = async (messageId: string, editedContent: string) => {
-    if (!editedContent.trim()) {
-      setError("消息不能为空");
-      return;
+  const handleEditMessage = async (messageId: string, content: string) => {
+    const target = sessionId || localSessionId;
+    if (!target || isStreamingRef.current || !content.trim()) return false;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await editSessionTimeline(target, messageId, content, olderCursor);
+      if (activeViewSessionIdRef.current !== target) return false;
+      acceptTimelinePage(result.transcript_page);
+      setTranscriptMessages(current => current.map(item => {
+        if (item.role === "user" && item.id === messageId) return { ...item, content };
+        if (item.role !== "assistant") return item;
+        const answer = item.blocks[item.blocks.length - 1];
+        if (answer?.kind !== "content" || (answer.finalAnswerId ?? item.id) !== messageId) return item;
+        return { ...item, blocks: item.blocks.map(block => block === answer ? { ...answer, content } : block) };
+      }));
+      return true;
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "编辑失败");
+      return false;
+    } finally {
+      setBusy(false);
     }
-    await rerunFromTimeline(messageId, editedContent);
   };
 
   const handleStop = async () => {
@@ -2230,18 +1879,9 @@ const handleEditUserMessage = async (messageId: string, editedContent: string) =
     }));
     // 收到 ask_resolved 后再清除问题；维护期拒绝请求时保留用户填写的答案。
 
-    let activeReasoningId = "";
     let activeContentId = "";
     let activeContentText = "";
     const eventRefs = {
-      activeReasoningId: {
-        get value() {
-          return activeReasoningId;
-        },
-        set value(value: string) {
-          activeReasoningId = value;
-        },
-      },
       activeContentId: {
         get value() {
           return activeContentId;
@@ -2557,7 +2197,7 @@ const handleEditUserMessage = async (messageId: string, editedContent: string) =
       {inferenceTelemetry && activeSessionId && inferenceSessionId === activeSessionId && <InferenceDrawer
         data={inference.data} pending={inference.pending} error={inference.error}
         onClose={() => setInferenceSessionId("")} onRetry={inference.refresh}
-        onLoadOlder={() => void inference.loadOlder()} onModeChange={(enabled) => void inference.changeMode(enabled)}
+        onLoadOlder={() => void inference.loadOlder()}
       />}
 
       <section
@@ -2691,11 +2331,11 @@ const handleEditUserMessage = async (messageId: string, editedContent: string) =
             inferenceAttempts={inference.attemptsByRun}
             onOpenInference={() => setInferenceSessionId(activeSessionId)}
             subagents={subagents}
-            actionsDisabled={displayedBusy || loading}
+            actionsDisabled={displayedBusy || loading || loadingOlder || isSubagentView}
             onOpenSubagent={(childSessionId) => openSubagentSession(childSessionId)}
-            onForkUserMessage={(messageId) => void handleForkFromMessage(messageId)}
+            onForkMessage={(messageId) => void handleForkFromMessage(messageId)}
             onRerunFromMessage={(messageId) => void handleRerunFromMessage(messageId)}
-            onEditUserMessage={(messageId, content) => void handleEditUserMessage(messageId, content)}
+            onEditMessage={handleEditMessage}
           />
         </div>
 

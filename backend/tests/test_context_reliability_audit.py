@@ -38,7 +38,7 @@ def setup_client(monkeypatch, config):
     FakeAsyncClient.reset()
     monkeypatch.setattr("app.services.llm_client.httpx.AsyncClient", FakeAsyncClient)
     monkeypatch.setattr("app.runtime.engine.llm_config_service.resolve_for_conversation", lambda conversation: config)
-    monkeypatch.setattr(agent_engine, "_build_system_messages", lambda *args, **kwargs: [{"role": "system", "content": "root"}])
+    monkeypatch.setattr("app.runtime.engine.prompt_service.compile_parts", lambda *args, **kwargs: ([{"role": "system", "content": "root"}], {"role":"user","content":"state"}))
     schemas = tool_service.list_tool_schemas(AgentSession("catalog"))
     monkeypatch.setattr(tool_service, "list_tool_schemas", lambda session: [schema for schema in schemas if schema["function"]["name"] == "conversation_read"])
 

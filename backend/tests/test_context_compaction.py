@@ -245,8 +245,9 @@ def test_context_compact_accounts_for_active_tool_schemas(monkeypatch, tmp_path)
     result = asyncio.run(tool_service._handle_context_compact(session, {"strategy": "balanced"}))
 
     assert result.status == "success"
-    assert active_tool in captured["tools"]
-    assert tool_service.get_context_compact_schema() in captured["tools"]
+    from app.services.tool_display_service import tool_display_service
+    expected = tool_display_service.annotate_schemas([tool_service.get_context_compact_schema(), active_tool])
+    assert captured["tools"] == expected
 
 
 async def collect_stream(session: AgentSession, message: str) -> list[dict[str, Any]]:
@@ -271,9 +272,8 @@ def test_engine_exposes_context_tool_only_in_warning_and_hides_warning_from_user
     )
     monkeypatch.setattr("app.runtime.engine.tool_service.list_tool_schemas", lambda session: [])
     monkeypatch.setattr(
-        agent_engine,
-        "_build_system_messages",
-        lambda *args, **kwargs: [{"role": "system", "content": "security rules"}],
+        "app.runtime.engine.prompt_service.compile_parts",
+        lambda *args, **kwargs: ([{"role": "system", "content": "security rules"}], {"role":"user","content":"state"}),
     )
     observed: dict[str, Any] = {}
 
@@ -310,9 +310,8 @@ def test_agent_can_call_context_compact_and_run_continues(monkeypatch, tmp_path)
     )
     monkeypatch.setattr("app.runtime.engine.tool_service.list_tool_schemas", lambda session: [])
     monkeypatch.setattr(
-        agent_engine,
-        "_build_system_messages",
-        lambda *args, **kwargs: [{"role": "system", "content": "security rules"}],
+        "app.runtime.engine.prompt_service.compile_parts",
+        lambda *args, **kwargs: ([{"role": "system", "content": "security rules"}], {"role":"user","content":"state"}),
     )
     round_index = {"value": 0}
     observed_tool_names: list[set[str]] = []
@@ -351,7 +350,7 @@ def test_agent_can_call_context_compact_and_run_continues(monkeypatch, tmp_path)
     events = asyncio.run(collect_stream(session, "continue"))
 
     assert "context_compact" in observed_tool_names[0]
-    assert "context_compact" not in observed_tool_names[-1]
+    assert observed_tool_names[-1] == observed_tool_names[0]  # 压缩不改变可用工具前缀
     assert any(event["type"] == "context_compacted" for event in events)
     compacted = next(event["payload"] for event in events if event["type"] == "context_compacted")
     assert compacted["compaction_strategy"] == "tool_result_truncate"

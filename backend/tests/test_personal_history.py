@@ -342,7 +342,7 @@ def test_timeline_revokes_learned_sources_and_inherits_temporary(tmp_path):
     memory.observe(b, msg)
     service = TimelineService()
     assert "默认使用英文" in memory.runtime_memory(b)
-    service.rerun_from_message(session=b, source_message_id=msg["message_id"], edited_content="仅这次用英文")
+    service.edit_message(session=b, source_message_id=msg["message_id"], content="仅这次用英文")
     assert not memory.entries(subject)
     memory.configure(subject, {}, b.session_id, True)
     fork = service.fork_from_message(source_session=b, source_conversation=store_service.get_conversation(b.conversation_id),

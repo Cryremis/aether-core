@@ -22,7 +22,7 @@ class SessionSummary(BaseModel):
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     skills: list[SkillCard] = Field(default_factory=list)
     files: list[FileRecord] = Field(default_factory=list)
-    messages: list[dict[str, Any]] = Field(default_factory=list)
+    transcript_page: dict[str, Any]
     transcript: list[dict[str, Any]] = Field(default_factory=list)
     context_state: dict[str, Any] = Field(default_factory=dict)
     runtime: dict[str, Any] | None = None
@@ -54,4 +54,5 @@ class TimelineRerunRequest(BaseModel):
 
 class TimelineEditRequest(BaseModel):
     message_id: str
+    before: str | None = Field(default=None, max_length=384)
     content: str
