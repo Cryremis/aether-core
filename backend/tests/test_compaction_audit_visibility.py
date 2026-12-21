@@ -253,3 +253,23 @@ def test_edit_and_rerun_refresh_history_page_boundaries(tmp_path):
     assert result["transcript"][-1] == anchor
     assert result["rerun_prompt"] == anchor["content"]
     assert result["transcript_page"]["total"] == 15
+
+
+def test_prompt_navigation_uses_only_visible_user_rows_and_revision(tmp_path):
+    session, _, _ = setup_session(tmp_path)
+    session.messages.append(adapter.make_internal_user_message("hidden", turn_index=9, kind="skill_context"))
+    session_service.persist(session)
+    client = TestClient(app)
+    path = f"/api/v1/agent/sessions/{session.session_id}/transcript"
+    params = {"end": 12, "revision": 0}
+    assert client.get(path + "/prompts", params=params).status_code == 401
+    marks = client.get(path + "/prompts", params=params, headers=headers()).json()["data"]
+    assert marks == list(range(0, 12, 2))
+    previews = client.get(path + "/prompts", params={**params, "previews": True}, headers=headers()).json()["data"]
+    assert [m["index"] for m in previews] == marks
+    assert all(len(m["preview"]) == 200 for m in previews)
+    page = client.get(path, params={**params, "limit": 2}, headers=headers()).json()["data"]
+    assert page["transcript"][0]["id"] == session.messages[marks[-1]]["message_id"]
+    for endpoint in (path, path + "/prompts"):
+        assert client.get(endpoint, params={**params, "revision": 8}, headers=headers()).status_code == 409
+        assert client.get(endpoint, params={**params, "end": 17}, headers=headers()).status_code == 409

@@ -39,7 +39,7 @@ export class TranscriptStore {
       if (byId.has(id) && !this.byId.has(id)) this.dirty.add(id);
     }
     this.byId = byId;
-    if (this.order.length !== next.length || this.order.some((row, index) => row.id !== next[index].id)) {
+    if (this.order.length !== next.length || this.order.some((row, index) => row.id !== next[index].id || (row.role === "user" && row !== next[index]))) {
       this.order = next;
       this.listeners.forEach((listener) => listener());
     }

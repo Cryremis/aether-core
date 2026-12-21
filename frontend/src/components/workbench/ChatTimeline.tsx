@@ -1,3 +1,6 @@
+import { PromptRail } from "./PromptRail";
+import { useHistoryWindow } from "./useHistoryWindow";
+import type { PromptMark, WorkbenchTranscriptPage } from "../../api/client";
 import { createPortal } from "react-dom";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from "react";
 import { defaultRangeExtractor, useVirtualizer } from "@tanstack/react-virtual";
@@ -19,10 +22,7 @@ type ChatTimelineProps = {
   transcriptStore?: TranscriptStore;
   sessionId?: string;
   auditSessionId?: string;
-  hasOlder?: boolean;
-  loadingOlder?: boolean;
-  olderError?: string;
-  onLoadOlder?: () => void;
+  historyPage?: WorkbenchTranscriptPage["transcript_page"] | null;
   loading: boolean;
   messages: ChatMessage[];
   onForkMessage?: (messageId: string) => void;
@@ -1267,7 +1267,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
   const {
     contentRef, scrollElement, scrollToLatestRef, transcriptStore, loading, messages,
     subagents, sessionId, actionsDisabled = false, showMessageTimestamps = false,
-    hasOlder = false, loadingOlder = false, olderError, inferenceAttempts,
+    historyPage, inferenceAttempts,
   } = props;
   const { hideReasoning } = useAppPreferences();
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
@@ -1282,19 +1282,21 @@ export function ChatTimeline(props: ChatTimelineProps) {
     onOpenInference: () => handlers.current.onOpenInference?.(),
   }), []);
   const virtual = scrollElement !== undefined;
-  const editIndex = useMemo(() => editingMessageId ? messages.findIndex((row) => row.id === editingMessageId) : -1,
-    [editingMessageId, messages]);
+  const history = useHistoryWindow(sessionId, historyPage, messages);
+  const { count, offset, setRange } = history;
+  const editIndex = editingMessageId ? history.findRow(editingMessageId) : -1;
   const getScrollElement = useCallback(() => scrollElement ?? null, [scrollElement]);
-  const getItemKey = useCallback((index: number) => messages[index].id, [messages]);
+  const getItemKey = useCallback((index: number) => index < offset ? `history-${index}` : messages[index - offset].id, [messages, offset]);
   const estimateSize = useCallback(() => 120, []);
   const virtualizer = useVirtualizer({
-    count: messages.length,
+    count,
     enabled: virtual,
     getScrollElement,
     getItemKey,
     estimateSize,
     gap: 10,
-    paddingStart: hasOlder ? 92 : 24,
+    paddingStart: 24,
+    scrollPaddingStart: 16,
     paddingEnd: 40,
     overscan: 5,
     anchorTo: "end",
@@ -1319,21 +1321,47 @@ export function ChatTimeline(props: ChatTimelineProps) {
 
   const visibleItems = virtualizer.getVirtualItems();
   const viewportHeight = virtualizer.scrollRect?.height ?? 0;
-  const contentHeight = virtualizer.getTotalSize();
-  const nearStart = virtualizer.range?.startIndex !== undefined && virtualizer.range.startIndex <= 2;
+  const start = virtualizer.range?.startIndex ?? 0;
+  const end = virtualizer.range?.endIndex ?? -1;
+  const [target, setTarget] = useState<PromptMark | null>(null);
+  const [highlight, setHighlight] = useState("");
   useEffect(() => {
-    if (!scrollElement || !hasOlder || loading || loadingOlder || olderError
-        || !viewportHeight || (!nearStart && contentHeight > viewportHeight)) return;
-    // 初次定位到最新消息后，再用实际布局判断是否需要补历史。
-    const frame = window.requestAnimationFrame(() => {
-      const { clientHeight, scrollHeight, scrollTop } = scrollElement;
-      if (clientHeight > 0 && (scrollHeight <= clientHeight
-          || (scrollTop <= 280 && scrollHeight - clientHeight - scrollTop > 80))) {
-        handlers.current.onLoadOlder?.();
-      }
-    });
-    return () => window.cancelAnimationFrame(frame);
-  }, [scrollElement, hasOlder, viewportHeight, contentHeight, nearStart, loading, loadingOlder, olderError]);
+    if (!loading && offset && initialized.current && end >= 0) {
+      setRange({ start: Math.max(0, start - 6), end: end + 7 });
+    }
+  }, [start, end, loading, offset, setRange]);
+  const jump = (mark: PromptMark) => {
+    const smooth = Math.abs(mark.index - start) <= 8 && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    setTarget(mark);
+    virtualizer.scrollToIndex(mark.index, { align: "start", behavior: smooth ? "smooth" : "auto" });
+  };
+  const located = target && history.at(target.index);
+  const ready = located?.role === "user" ? located.id : null;
+  const scrollTop = virtualizer.scrollOffset ?? 0;
+  const atBottom = scrollTop + viewportHeight >= virtualizer.getTotalSize() - 3;
+  // A jump leaves 16px of breathing room. Ignore the preceding row's trailing margin.
+  const topRow = visibleItems.find(row => row.end > scrollTop + 16)?.index ?? start;
+  useEffect(() => {
+    if (!target || !scrollElement) return;
+    const timer = ready ? window.setTimeout(() => {
+      virtualizer.scrollToIndex(target.index, { align: "start" });
+      setHighlight(ready);
+      setTarget(null);
+    }, 280) : undefined;
+    const cancel = () => setTarget(null);
+    scrollElement.addEventListener("wheel", cancel, { passive: true });
+    scrollElement.addEventListener("touchstart", cancel, { passive: true });
+    return () => {
+      clearTimeout(timer);
+      scrollElement.removeEventListener("wheel", cancel);
+      scrollElement.removeEventListener("touchstart", cancel);
+    };
+  }, [target, ready, scrollElement, virtualizer]);
+  useEffect(() => {
+    if (!highlight) return;
+    const timer = window.setTimeout(() => setHighlight(""), 1100);
+    return () => clearTimeout(timer);
+  }, [highlight]);
 
   const renderRow = (item: ChatMessage) => (
     <TimelineRow key={item.id} item={item} {...actions} transcriptStore={transcriptStore}
@@ -1343,6 +1371,9 @@ export function ChatTimeline(props: ChatTimelineProps) {
   );
 
   return (
+    <>
+    {virtual && !loading && <PromptRail sessionId={sessionId} revision={historyPage?.revision ?? 0} offset={offset} marks={history.prompts} current={atBottom ? count - 1 : topRow} height={viewportHeight} jump={jump} />}
+    {history.error && <div className="prompt-history-error" role="alert">{history.error} <button onClick={history.retry}>重试</button></div>}
     <div ref={contentRef} className={virtual ? "chat-container chat-container--virtual" : "chat-container"}>
       {loading ? (
         <div className="welcome-screen anim-enter">
@@ -1362,22 +1393,17 @@ export function ChatTimeline(props: ChatTimelineProps) {
 
       {virtual ? (
         <div className="chat-virtual-list" style={{ height: virtualizer.getTotalSize() }}>
-          {hasOlder && nearStart && (
-            <div className="chat-history-loader">
-              <button type="button" disabled={loadingOlder} onClick={() => handlers.current.onLoadOlder?.()}>
-                {loadingOlder ? "正在加载更早消息" : olderError ? "重试加载历史" : "加载更早消息"}
-              </button>
-              {olderError && <span role="status">{olderError}</span>}
-            </div>
-          )}
-          {visibleItems.map((row) => (
-            <div key={row.key} ref={virtualizer.measureElement} data-index={row.index}
-              className="chat-virtual-list__row" style={{ transform: `translateY(${row.start}px)` }}>
-              {renderRow(messages[row.index])}
-            </div>
-          ))}
+          {visibleItems.map(row => {
+            const item = history.at(row.index);
+            return <div key={row.key} ref={item ? virtualizer.measureElement : undefined} data-index={row.index}
+              className={`chat-virtual-list__row${highlight && item?.id === highlight ? " is-located" : ""}`}
+              style={{ transform: `translateY(${row.start}px)` }}>
+              {item ? renderRow(item) : <div className="prompt-history-placeholder" aria-label="正在加载历史消息" />}
+            </div>;
+          })}
         </div>
       ) : messages.map(renderRow)}
     </div>
+    </>
   );
 }

@@ -1487,14 +1487,19 @@ export async function getSessionSummary(sessionId: string, signal?: AbortSignal)
   return response.json();
 }
 
-export async function getOlderTranscript(sessionId: string, before: string, signal: AbortSignal): Promise<WorkbenchTranscriptPage> {
-  const response = await apiFetch(`/agent/sessions/${encodeURIComponent(sessionId)}/transcript?before=${encodeURIComponent(before)}`, { signal });
-  if (response.status === 409) throw new TranscriptChangedError();
-  if (!response.ok) throw new Error(await readErrorMessage(response, "读取更早消息失败"));
+export type PromptMark = { index: number; preview?: string };
+type TranscriptRanges = { prompts: number[]; previews: Required<PromptMark>[]; messages: WorkbenchTranscriptPage };
+
+export async function readTranscriptRange<T extends keyof TranscriptRanges>(
+  sessionId: string, kind: T, end: number, revision: number, signal: AbortSignal,
+): Promise<TranscriptRanges[T]> {
+  const path = `/agent/sessions/${encodeURIComponent(sessionId)}/transcript${kind === "messages" ? "" : "/prompts"}`;
+  const query = new URLSearchParams({ end: String(end), revision: String(revision) });
+  if (kind === "previews") query.set("previews", "true");
+  const response = await apiFetch(`${path}?${query}`, { signal });
+  if (!response.ok) throw new Error(await readErrorMessage(response, "读取历史失败"));
   return (await response.json()).data;
 }
-
-export class TranscriptChangedError extends Error {}
 
 export async function getNoticeText(sessionId: string, eventId: string, audit: boolean): Promise<string> {
   const response = await apiFetch(`/${audit ? "admin/conversations" : "agent/sessions"}/${encodeURIComponent(sessionId)}/notices/${encodeURIComponent(eventId)}`);

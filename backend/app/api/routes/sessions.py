@@ -174,16 +174,31 @@ def get_session_summary(session_id: str, auth: AuthContext = Depends(get_auth_co
 @router.get("/{session_id}/transcript")
 def get_session_transcript(session_id: str, auth: AuthContext = Depends(get_auth_context),
                            before: str | None = Query(None, max_length=384),
+                           end: int | None = Query(None, ge=1),
+                           revision: int | None = Query(None, ge=0),
                            limit: int = Query(40, ge=1, le=100)) -> ApiResponse:
     _authorized_conversation(session_id, auth)
     session = session_service.get_or_create(session_id)
     try:
-        page = transcript_service.workbench_page(session, limit=limit, before=before)
+        page = transcript_service.workbench_page(session, limit=limit, before=before, end=end, revision=revision)
     except LookupError as exc:
         raise HTTPException(status_code=409, detail="聊天历史已变化，请重新加载会话") from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="历史游标无效") from exc
     return ApiResponse(message="聊天历史", data=page)
+
+
+@router.get("/{session_id}/transcript/prompts")
+def get_prompt_index(session_id: str, end: int = Query(ge=1), revision: int = Query(ge=0),
+                     previews: bool = False,
+                     auth: AuthContext = Depends(get_auth_context)) -> ApiResponse:
+    _authorized_conversation(session_id, auth)
+    session = session_service.get_or_create(session_id)
+    try:
+        prompts = transcript_service.prompt_index(session, end=end, revision=revision, previews=previews)
+    except LookupError as exc:
+        raise HTTPException(status_code=409, detail="聊天历史已变化，请重新加载会话") from exc
+    return ApiResponse(message="用户消息索引", data=prompts)
 
 
 @router.get("/{session_id}/notices/{event_id}")

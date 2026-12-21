@@ -17,8 +17,6 @@ import {
   getDownloadUrl,
   getUserLlmConfig,
   getSessionSummary,
-  getOlderTranscript,
-  TranscriptChangedError,
   type WorkbenchTranscriptPage,
   getSessionElicitation,
   getCrossChatInbox,
@@ -202,13 +200,9 @@ export function WorkbenchPage({
   const [transcriptStore] = useState(() => new TranscriptStore());
   const transcriptMessages = useSyncExternalStore(transcriptStore.subscribe, transcriptStore.snapshot);
   const setTranscriptMessages = transcriptStore.set;
-  const [olderCursor, setOlderCursor] = useState<string | null>(null);
-  const [loadingOlder, setLoadingOlder] = useState(false);
-  const [olderError, setOlderError] = useState("");
+  const [historyPage, setHistoryPage] = useState<WorkbenchTranscriptPage["transcript_page"] | null>(null);
   const historyPageRequest = useRef<AbortController | null>(null);
-  const olderPageRequest = useRef<AbortController | null>(null);
   const transcriptOwnerRef = useRef("");
-  const transcriptPageRef = useRef<WorkbenchTranscriptPage["transcript_page"] | null>(null);
   const scrollToLatestRef = useRef<(() => void) | null>(null);
   const [pendingUserEcho, setPendingUserEcho] = useState<PendingUserEcho | null>(null);
   const [skills, setSkills] = useState<SkillItem[]>([]);
@@ -443,7 +437,6 @@ window.addEventListener("resize", handleResize);
     return () => {
       mountedRef.current = false;
       historyPageRequest.current?.abort();
-      olderPageRequest.current?.abort();
       transcriptStore.flush();
       abortControllerRef.current?.abort();
       childAbortControllerRef.current?.abort();
@@ -660,21 +653,11 @@ window.addEventListener("resize", handleResize);
     }
     const activeRun = summary.active_run?.status === "running" ? summary.active_run : null;
     const page = summary.transcript_page;
-    const previousPage = transcriptPageRef.current;
     const incoming = summary.transcript ?? [];
     const rows = fromTranscriptMessages(incoming.filter((row) =>
       row.role !== "assistant" || !activeRun || row.runId !== activeRun.run_id));
-    const anchor = incoming[0]?.id;
-    const current = transcriptStore.read();
-    const overlap = anchor ? current.findIndex((row) => row.id === anchor) : -1;
-    if (page && previousPage?.revision === page.revision && previousPage.start < page.start && overlap >= 0) {
-      setTranscriptMessages([...current.slice(0, overlap), ...rows]);
-      transcriptPageRef.current = { ...page, start: previousPage.start, next_cursor: previousPage.next_cursor };
-    } else {
-      setTranscriptMessages(rows);
-      transcriptPageRef.current = page ?? null;
-    }
-    setOlderCursor(transcriptPageRef.current?.next_cursor ?? null);
+    setTranscriptMessages(rows);
+    setHistoryPage(page ?? null);
     setCompactionProgress(activeRun?.compaction_stage === "pruning" ? "正在裁剪历史上下文"
       : activeRun?.compaction_stage === "summarizing" ? "正在生成任务摘要" : "");
     setPendingUserEcho(null);
@@ -717,40 +700,6 @@ window.addEventListener("resize", handleResize);
       return activeRun;
     }
     return null;
-  };
-
-  const loadOlderTranscript = async () => {
-    if (!olderCursor || !activeSessionId || olderPageRequest.current || loading) return;
-    if (olderError === "聊天历史已变化，请重新加载会话") {
-      if (!displayedBusy) requestSessionReload(activeSessionId);
-      return;
-    }
-    const request = new AbortController();
-    olderPageRequest.current = request;
-    setLoadingOlder(true);
-    setOlderError("");
-    try {
-      const page = await getOlderTranscript(activeSessionId, olderCursor, request.signal);
-      if (request.signal.aborted || activeViewSessionIdRef.current !== activeSessionId) return;
-      setTranscriptMessages((current) => {
-        const ids = new Set(current.map((item) => item.id));
-        return [...fromTranscriptMessages(page.transcript).filter((item) => !ids.has(item.id)), ...current];
-      });
-      setOlderCursor(page.transcript_page.next_cursor);
-      if (transcriptPageRef.current) {
-        transcriptPageRef.current = { ...transcriptPageRef.current, start: page.transcript_page.start,
-          next_cursor: page.transcript_page.next_cursor };
-      }
-    } catch (error) {
-      if (request.signal.aborted) return;
-      setOlderError(error instanceof TranscriptChangedError ? "聊天历史已变化，请重新加载会话"
-        : error instanceof Error ? error.message : "读取更早消息失败");
-    } finally {
-      if (olderPageRequest.current === request) {
-        olderPageRequest.current = null;
-        setLoadingOlder(false);
-      }
-    }
   };
 
   const refreshSubagents = async (targetSessionId = mainSessionId) => {
@@ -818,8 +767,7 @@ window.addEventListener("resize", handleResize);
       setLocalSessionId(null);
       newlyCreatedSessionRef.current = null;
       setTranscriptMessages([]);
-      setOlderCursor(null);
-      transcriptPageRef.current = null;
+      setHistoryPage(null);
       setCompactionProgress("");
       transcriptOwnerRef.current = "";
       setPendingUserEcho(null);
@@ -849,15 +797,10 @@ window.addEventListener("resize", handleResize);
       return;
     }
 
-    olderPageRequest.current?.abort();
-    olderPageRequest.current = null;
-    setLoadingOlder(false);
-    setOlderError("");
     if (transcriptOwnerRef.current !== targetSessionId) {
       transcriptOwnerRef.current = targetSessionId;
       setTranscriptMessages([]);
-      setOlderCursor(null);
-      transcriptPageRef.current = null;
+      setHistoryPage(null);
       setCompactionProgress("");
     }
     const historyRequest = new AbortController();
@@ -1640,15 +1583,6 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
     }
   };
 
-  const acceptTimelinePage = (page: WorkbenchTranscriptPage["transcript_page"]) => {
-    olderPageRequest.current?.abort();
-    olderPageRequest.current = null;
-    setLoadingOlder(false);
-    setOlderError("");
-    transcriptPageRef.current = page;
-    setOlderCursor(page.next_cursor);
-  };
-
   const rerunFromTimeline = async (messageId: string) => {
     const effectiveSessionId = sessionId || localSessionId;
     if (!effectiveSessionId || isStreamingRef.current) return;
@@ -1660,7 +1594,7 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
     try {
       const rerunResult = await rerunSessionTimeline(effectiveSessionId, messageId);
       if (activeViewSessionIdRef.current !== effectiveSessionId) return;
-      acceptTimelinePage(rerunResult.transcript_page);
+      setHistoryPage(rerunResult.transcript_page);
       setTranscriptMessages(fromTranscriptMessages(rerunResult.transcript));
 
       const assistantId = `assistant-rerun-${Date.now()}`;
@@ -1787,9 +1721,9 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
     setBusy(true);
     setError("");
     try {
-      const result = await editSessionTimeline(target, messageId, content, olderCursor);
+      const result = await editSessionTimeline(target, messageId, content, historyPage?.next_cursor ?? null);
       if (activeViewSessionIdRef.current !== target) return false;
-      acceptTimelinePage(result.transcript_page);
+      setHistoryPage(result.transcript_page);
       setTranscriptMessages(current => current.map(item => {
         if (item.role === "user" && item.id === messageId) return { ...item, content };
         if (item.role !== "assistant") return item;
@@ -2322,16 +2256,13 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
             scrollElement={historyElement}
             scrollToLatestRef={scrollToLatestRef}
             transcriptStore={transcriptStore}
-            hasOlder={Boolean(olderCursor)}
-            loadingOlder={loadingOlder}
-            olderError={olderError}
-            onLoadOlder={() => void loadOlderTranscript()}
+            historyPage={historyPage}
             loading={loading}
             messages={messages}
             inferenceAttempts={inference.attemptsByRun}
             onOpenInference={() => setInferenceSessionId(activeSessionId)}
             subagents={subagents}
-            actionsDisabled={displayedBusy || loading || loadingOlder || isSubagentView}
+            actionsDisabled={displayedBusy || loading || isSubagentView}
             onOpenSubagent={(childSessionId) => openSubagentSession(childSessionId)}
             onForkMessage={(messageId) => void handleForkFromMessage(messageId)}
             onRerunFromMessage={(messageId) => void handleRerunFromMessage(messageId)}

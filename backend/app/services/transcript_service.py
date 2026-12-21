@@ -65,9 +65,29 @@ class TranscriptService:
             "next_cursor": base64.urlsafe_b64encode(json.dumps(cursor).encode()).decode() if cursor else None,
         }
 
-    def workbench_page(self, session, *, limit: int, before: str | None = None) -> dict[str, Any]:
-        transcript = self.current_transcript(session)
-        end = self.cursor_index(session, before) if before else len(transcript)
+    def _checked_end(self, session, end: int, revision: int):
+        rows = self.current_transcript(session)
+        if revision != (session.context_state.get("timeline") or {}).get("revision", 0) or end > len(rows):
+            raise LookupError("stale history range")
+        return rows
+
+    def prompt_index(self, session, *, end: int, revision: int, previews: bool = False):
+        rows = self._checked_end(session, end, revision)
+        # 首次只传行号。悬停时再取附近一小组预览，不传工具回执和隐藏的模型输入。
+        if not previews:
+            return [i for i in range(end) if rows[i]["role"] == "user"]
+        return [{"index": i, "preview": rows[i]["content"][:200]}
+                for i in range(max(0, end - 64), end) if rows[i]["role"] == "user"]
+
+    def workbench_page(self, session, *, limit: int, before: str | None = None,
+                       end: int | None = None, revision: int | None = None) -> dict[str, Any]:
+        if end is not None:
+            if before or revision is None:
+                raise ValueError("invalid history range")
+            transcript = self._checked_end(session, end, revision)
+        else:
+            transcript = self.current_transcript(session)
+            end = self.cursor_index(session, before) if before else len(transcript)
         rows, size = [], 0
         for item in reversed(transcript[max(0, end - limit):end]):
             row = self._workbench_preview(item)
