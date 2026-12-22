@@ -1,0 +1,140 @@
+x-env: &env
+  APP_ENV: production
+  APP_DEBUG: "false"
+  APP_PUBLIC_BASE_URL: "${PUBLIC_URL:?}"
+  CORS_ORIGINS: '["${PUBLIC_URL:?}"]'
+  RUNTIME_ROLE: api
+  RUNTIME_POSTGRES_DSN: "postgresql://runtime:${DB_PASSWORD:?}@db:5432/runtime"
+  RUNTIME_DB_POOL_SIZE: "6"
+  RUNTIME_ADMISSION_SLOTS: "8"
+  AGENT_EVENT_BATCH_SIZE: "128"
+  MAX_CONCURRENT_AGENT_RUNS: "${RUN_SLOTS:-128}"
+  MAX_CONCURRENT_LLM_REQUESTS_PER_PROVIDER: "${LOCAL_MODEL_SLOTS:-32}"
+  RUNTIME_PROVIDER_SLOTS: "${MODEL_SLOTS:?}"
+  RUNTIME_PROVIDER_RPM: "${MODEL_RPM:?}"
+  RUNTIME_PROVIDER_TPM: "${MODEL_TPM:?}"
+  EXPECTED_WORKERS: "${EXPECTED_WORKERS:-1}"
+  STORAGE_ROOT: /srv/aethercore/storage
+  BUILT_IN_SKILLS_DIR: /srv/skills
+  AUTH_SECRET_KEY: "${AUTH_SECRET_KEY:?}"
+  AUTH_SYSTEM_ADMIN_PASSWORD: "${ADMIN_PASSWORD:?}"
+  CAPABILITY_SECRET_ENCRYPTION_KEY: "${CAPABILITY_SECRET_ENCRYPTION_KEY:?}"
+  LLM_BASE_URL: "${LLM_BASE_URL:?}"
+  LLM_MODEL: "${LLM_MODEL:?}"
+  LLM_API_KEY: "${LLM_API_KEY:?}"
+  LLM_NETWORK_ENABLED: "false"
+  LLM_MODEL_DISCOVERY_ENABLED: "false"
+  MODELS_FETCH_ENABLED: "false"
+  AETHERCORE_DISABLE_MODELS_FETCH: "true"
+  SANDBOX_EXECUTOR: docker
+  SANDBOX_LOCAL_ENABLED: "false"
+  SANDBOX_FAIL_CLOSED: "true"
+  SANDBOX_ALLOW_NETWORK: "false"
+  SANDBOX_DOCKER_NETWORK_MODE: none
+  SANDBOX_DOCKER_IMAGE: "${SANDBOX_IMAGE:?}"
+
+x-safe: &safe
+  image: "${RUNTIME_IMAGE:?}"
+  restart: unless-stopped
+  init: true
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  tmpfs: ["/tmp:size=256m,mode=1777"]
+  stop_grace_period: 100s
+  pids_limit: 512
+  logging:
+    options: {max-size: "20m", max-file: "5"}
+
+x-runtime: &runtime
+  <<: *safe
+  volumes: ["data:/srv/aethercore/storage"]
+  depends_on:
+    db: {condition: service_healthy}
+
+services:
+  db:
+    image: &pg postgres:15-alpine@sha256:2e7b888f221193cddee9ce554d3311dc8be197a5d0c904fe30f5f568e0f99851
+    restart: unless-stopped
+    command: ["postgres", "-c", "max_connections=240"]
+    environment:
+      POSTGRES_PASSWORD: "${PG_ADMIN_PASSWORD:?}"
+      RUNTIME_PASSWORD: "${DB_PASSWORD:?}"
+    volumes:
+      - pg:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/01-runtime.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "runtime", "-d", "runtime"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    stop_grace_period: 90s
+  api:
+    <<: *runtime
+    environment:
+      <<: *env
+      AETHERCORE_CONTROL_FILE: /control/api.json
+    volumes:
+      - data:/srv/aethercore/storage
+      - control:/control
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8100/api/v1/health/ready', timeout=3)"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+  worker:
+    <<: *runtime
+    environment:
+      <<: *env
+      RUNTIME_ROLE: worker
+      RUNTIME_NODE_ID: "${NODE_ID:?}"
+    command: ["sh", "-ec", "python check.py worker && exec python -m app.cluster worker"]
+  scheduler:
+    <<: *runtime
+    environment:
+      <<: *env
+      RUNTIME_ROLE: scheduler
+    command: ["python", "-m", "app.cluster", "scheduler"]
+  monitor:
+    <<: *safe
+    volumes: ["control:/control:ro"]
+    environment:
+      EXPECTED_WORKERS: "${EXPECTED_WORKERS:-1}"
+      ALERT_WEBHOOK: "${ALERT_WEBHOOK:?}"
+    command: ["python", "monitor.py"]
+    depends_on:
+      api: {condition: service_healthy}
+  edge:
+    image: nginx:alpine@sha256:b3c656d55d7ad751196f21b7fd2e8d4da9cb430e32f646adcf92441b72f82b14
+    restart: unless-stopped
+    read_only: true
+    tmpfs: ["/tmp:size=128m", "/var/cache/nginx:size=64m", "/var/run"]
+    volumes: ["./edge.conf:/etc/nginx/nginx.conf:ro"]
+    depends_on:
+      api: {condition: service_healthy}
+  snapshot:
+    profiles: ["ops"]
+    image: *pg
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    environment:
+      PGUSER: runtime
+      PGDATABASE: runtime
+      PGHOST: db
+      PGPASSWORD: "${DB_PASSWORD:?}"
+      PGCONNECT_TIMEOUT: "5"
+      RUNTIME_IMAGE: "${RUNTIME_IMAGE:?}"
+    volumes:
+      - data:/data
+      - "${BACKUP_DIR:?}:/vault"
+      - ./snapshot.sh:/snapshot.sh:ro
+    entrypoint: ["sh", "/snapshot.sh"]
+
+networks:
+  default:
+    internal: true
+volumes:
+  data:
+  pg:
+  control:

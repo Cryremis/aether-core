@@ -19,7 +19,7 @@ class CrossChatStore:
             "NOT EXISTS(SELECT 1 FROM private_sessions p WHERE p.session_id=conversations.session_id)",
             "json_valid(metadata_json)",
             "json_type(metadata_json) = 'object'",
-            *(f"coalesce(json_extract(metadata_json,'$.{field}'),0) IN (0,'')"
+            *(f"coalesce(CAST(json_extract(metadata_json,'$.{field}') AS TEXT),'') IN ('0','','false')"
               for field in ("temporary", "subagent", "group_id", "is_group", "im_group_id", "groupId")),
             "coalesce(json_extract(metadata_json,'$.chat_type'),'') NOT IN ('group','channel')",
             "coalesce(json_extract(metadata_json,'$.conversation_mode'),'') != 'group_member'",

@@ -2,7 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+from time import perf_counter
 from weakref import WeakValueDictionary
+
+from app.core.config import settings
+from app.services.runtime_metrics import metrics
 
 
 _slots = WeakValueDictionary()
@@ -24,6 +28,13 @@ async def finish_on_cancel(operation):
 
 async def durable_io(function, *args, **kwargs):
     loop = asyncio.get_running_loop()
-    slots = _slots.setdefault(loop, asyncio.Semaphore(4))
+    capacity = max(2, settings.runtime_db_pool_size - 2) if settings.clustered else 4
+    slots = _slots.setdefault(loop, asyncio.Semaphore(capacity))
+    started = perf_counter()
     async with slots:
-        return await finish_on_cancel(asyncio.to_thread(function, *args, **kwargs))
+        metrics.elapsed("io_queue", started)
+        started = perf_counter()
+        try:
+            return await finish_on_cancel(asyncio.to_thread(function, *args, **kwargs))
+        finally:
+            metrics.elapsed("io_execution", started)

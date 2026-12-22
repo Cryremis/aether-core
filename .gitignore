@@ -8,6 +8,8 @@ __pycache__/
 venv/
 .runtime/
 .env
+ops/cluster/*.env
+ops/cluster/.env.*
 backend/.env
 *.egg-info/
 node_modules/
@@ -23,6 +25,8 @@ docs/
 !/docs/conversation-timeline.md
 !/docs/personal-memory.md
 !/docs/infrastructure-recovery.md
+!/docs/agent-runtime-scaling.md
+!/docs/runtime-rollout.md
 !/docs/market-skill-workspaces.md
 !/docs/harness-telemetry-and-eval.md
 .DS_Store

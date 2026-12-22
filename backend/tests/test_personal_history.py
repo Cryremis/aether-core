@@ -236,7 +236,8 @@ def test_memory_reaches_engine_without_ledger_injection(tmp_path, monkeypatch):
 
     user, _, b, _, _, _ = seed(tmp_path)
     from app.services.session_service import session_service
-    monkeypatch.setattr(session_service, "_sessions", {})
+    from app.services.session_cache import SessionCache
+    monkeypatch.setattr(session_service, "_sessions", SessionCache())
     session = session_service.get_or_create(b.session_id, workspace_id=b.workspace_id)
     memory.change(f"user:{user.user_id}", content="实验结果固定用毫秒")
     seen = []
@@ -356,7 +357,8 @@ def test_engine_retrieval_does_not_replay_in_next_turn(tmp_path, monkeypatch):
 
     user, _, b, _, _, _ = seed(tmp_path)
     from app.services.session_service import session_service
-    monkeypatch.setattr(session_service, "_sessions", {})
+    from app.services.session_cache import SessionCache
+    monkeypatch.setattr(session_service, "_sessions", SessionCache())
     session = session_service.get_or_create(b.session_id, workspace_id=b.workspace_id)
     seen = []
 

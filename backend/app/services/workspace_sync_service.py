@@ -12,6 +12,7 @@ from pathlib import Path
 
 from app.sandbox.models import SandboxWorkspace
 from app.sandbox.workspace_sync_helper import describe, safe_path
+from app.services.runtime_metrics import metrics
 
 
 @dataclass(frozen=True)
@@ -108,6 +109,7 @@ class WorkspaceSyncService:
                 return True
         return False
 
+    @metrics.timed("workspace_hydrate")
     async def hydrate_container(
         self,
         *,
@@ -154,6 +156,7 @@ class WorkspaceSyncService:
             "tombstones": list(state.tombstones),
         })
 
+    @metrics.timed("workspace_capture")
     async def capture_container_delta(
         self, *, docker_binary: str, container_name: str, workspace: SandboxWorkspace,
     ) -> WorkspaceState:

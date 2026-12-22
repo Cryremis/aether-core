@@ -1,0 +1,10 @@
+# One private encrypted attachable network per deployment. Start only worker on remote nodes.
+services:
+  db:
+    networks: [default, cluster]
+  worker:
+    networks: [cluster]
+networks:
+  cluster:
+    external: true
+    name: "${CLUSTER_NETWORK:?}"

@@ -7,6 +7,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import Callable, TypeVar
+from weakref import WeakValueDictionary
 
 from pydantic import BaseModel
 
@@ -19,7 +20,7 @@ T = TypeVar("T", bound=BaseModel)
 
 class RuntimeStateStore:
     def __init__(self) -> None:
-        self._locks: dict[tuple[str, str], threading.RLock] = {}
+        self._locks = WeakValueDictionary()
         self._global_lock = threading.Lock()
 
     def _get_lock(self, session_id: str, name: str) -> threading.RLock:
@@ -37,6 +38,8 @@ class RuntimeStateStore:
         return settings.sessions_root / session.session_id / "sandbox" / "metadata" / f"{name}.json"
 
     def load(self, session: AgentSession, name: str, model_type: type[T], default_factory) -> T:
+        if settings.clustered:
+            return self._postgres(session, name, model_type, default_factory)
         path = self.path_for(session, name)
         lock = self._get_lock(session.session_id, name)
         with lock:
@@ -54,12 +57,17 @@ class RuntimeStateStore:
                 return state
 
     def save(self, session: AgentSession, name: str, state: BaseModel) -> None:
+        if settings.clustered:
+            self._postgres(session, name, type(state), lambda: state, lambda _: state)
+            return
         path = self.path_for(session, name)
         lock = self._get_lock(session.session_id, name)
         with lock:
             self._write_unlocked(path, state)
 
     def update(self, session: AgentSession, name: str, model_type: type[T], default_factory, updater: Callable[[T], T]) -> T:
+        if settings.clustered:
+            return self._postgres(session, name, model_type, default_factory, updater)
         path = self.path_for(session, name)
         lock = self._get_lock(session.session_id, name)
         with lock:
@@ -76,6 +84,22 @@ class RuntimeStateStore:
             next_state = updater(state)
             self._write_unlocked(path, next_state)
             return next_state
+
+    def _postgres(self, session, name, model_type, default_factory, updater=None):
+        from app.cluster.database import transaction
+
+        with transaction() as tx:
+            key = (session.session_id, name)
+            if updater:
+                tx.lock(f"state:{session.session_id}:{name}")
+            row = tx.execute("SELECT payload FROM runtime_state WHERE session_id=? AND name=?", key).fetchone()
+            state = model_type.model_validate_json(row[0]) if row else default_factory()
+            if updater:
+                state = updater(state)
+                tx.execute("""INSERT INTO runtime_state VALUES(?,?,?)
+                    ON CONFLICT(session_id,name) DO UPDATE SET payload=excluded.payload""",
+                    (*key, state.model_dump_json()))
+            return state
 
     def _write_unlocked(self, path: Path, state: BaseModel) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)

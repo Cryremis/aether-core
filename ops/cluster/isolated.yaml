@@ -1,0 +1,17 @@
+x-test: &test
+  ISOLATED_TEST: "1"
+services:
+  api:
+    environment: *test
+  worker:
+    environment: *test
+  scheduler:
+    environment: *test
+  monitor:
+    environment: *test
+  fixture:
+    image: "${RUNTIME_IMAGE:?}"
+    read_only: true
+    cap_drop: [ALL]
+    volumes: ["./fixture.py:/srv/backend/fixture.py:ro"]
+    command: ["python", "-m", "uvicorn", "fixture:app", "--host", "0.0.0.0", "--port", "8000"]

@@ -51,22 +51,21 @@ def _run_stream(session, run_id: str, after_seq: int, *, leading=()) -> Streamin
             queue, live = await agent_run_service.subscribe_from(run_id, after_seq=after_seq)
             try:
                 cursor = after_seq
-                events = await durable_io(agent_run_service.list_events_after, run_id, cursor)
-                current_run = store_service.get_agent_run(run_id) or {}
-                current_run["event_cursor"] = max(
-                    int(current_run.get("event_cursor") or 0), int(events[-1].seq or 0) if events else 0,
-                )
-                snapshot = agent_run_service.get_answerable_elicitation(session)
-                yield _sse(AgentEvent(type="elicitation_snapshot", session_id=session.session_id,
-                                      payload={"snapshot": snapshot.model_dump(mode="json")}))
-                for event in events:
-                    cursor = int(event.seq or cursor)
-                    historical_pause = agent_run_service.is_historical_pause(event.type, event.payload, cursor, current_run)
-                    if historical_pause:
-                        event = event.model_copy(update={"payload": {**event.payload, "historical_pause": True}})
-                    yield _sse(event)
-                    if event.type == "completed" and not historical_pause:
-                        return
+                first_page = True
+                async for events, current_run in agent_run_service.replay_pages(run_id, cursor):
+                    if first_page:
+                        snapshot = agent_run_service.get_answerable_elicitation(session)
+                        yield _sse(AgentEvent(type="elicitation_snapshot", session_id=session.session_id,
+                                              payload={"snapshot": snapshot.model_dump(mode="json")}))
+                        first_page = False
+                    for event in events:
+                        cursor = int(event.seq or cursor)
+                        historical_pause = agent_run_service.is_historical_pause(event.type, event.payload, cursor, current_run)
+                        if historical_pause:
+                            event = event.model_copy(update={"payload": {**event.payload, "historical_pause": True}})
+                        yield _sse(event)
+                        if event.type == "completed" and not historical_pause:
+                            return
                 if not live:
                     if cursor < current_run["event_cursor"]:
                         # 无实时订阅且历史超出单批上限，客户端按当前游标取下一批。

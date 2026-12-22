@@ -89,6 +89,7 @@ class AgentSession:
     frozen_tools_hash: str = ""
     frozen_history_prefix_hash: str = ""
     ledger_revision: int = 0
+    admission_fingerprint: bytes | None = field(default=None, init=False, repr=False)
     transcript_revision: int = -1
     checkpoint_generation: int = field(default=0, init=False, repr=False)
     message_schema_version: int = CONTEXT_MESSAGE_SCHEMA_VERSION

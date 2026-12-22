@@ -10,6 +10,7 @@ from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from time import perf_counter
 from typing import Any, Awaitable, Callable
 from weakref import WeakValueDictionary
 
@@ -18,6 +19,9 @@ from app.runtime.event_protocol import make_event
 from app.core.config import settings
 from app.core.model_errors import public_run_error, public_run_error_code
 from app.schemas.agent import AgentEvent
+from app.services.event_queue import EventQueue, disconnect
+from app.services.event_writer import EventWriter
+from app.services.runtime_metrics import metrics
 from app.services.session_service import session_service
 from app.services.runtime_state import runtime_state_service
 from app.services.session_types import AgentSession
@@ -77,17 +81,24 @@ class AgentRunService:
         self._pending_run_failures: dict[str, tuple[str, str]] = {}
         self._view_lock = threading.Lock()
         self._waiting_input_sweeper_task: asyncio.Task[None] | None = None
+        self._pruner: asyncio.Task | None = None
+        self._writer = EventWriter()
 
     async def start_background_tasks(self) -> None:
         """启动等待输入超时巡检，进程重启后也能回收历史悬挂 run。"""
         if self._waiting_input_sweeper_task is not None and not self._waiting_input_sweeper_task.done():
             return
+        self._pruner = asyncio.create_task(self._prune_events(), name="agent-event-pruner")
         self._waiting_input_sweeper_task = asyncio.create_task(
             self._sweep_waiting_inputs(),
             name="agent-waiting-input-sweeper",
         )
 
     async def stop_background_tasks(self) -> None:
+        if self._pruner is not None:
+            self._pruner.cancel()
+            await asyncio.gather(self._pruner, return_exceptions=True)
+            self._pruner = None
         task = self._waiting_input_sweeper_task
         self._waiting_input_sweeper_task = None
         if task is None or task.done():
@@ -131,23 +142,53 @@ class AgentRunService:
         while True:
             try:
                 if not lifecycle_service.draining:
-                    self.expire_waiting_inputs_once()
+                    await durable_io(self.expire_waiting_inputs_once)
             except Exception:
                 logger.exception("Failed to sweep waiting agent runs")
             if not lifecycle_service.draining:
                 for run_id in tuple(self._pending_run_failures):
                     await self._retry_run_failure(run_id)
-            if settings.agent_run_event_retention_seconds:
-                try:
-                    for _ in range(RUN_EVENT_PRUNE_BATCHES_PER_SWEEP):
-                        if lifecycle_service.draining or not await durable_io(store_service.prune_expired_agent_run_events):
-                            break
-                        await asyncio.sleep(0.05)
-                except Exception:
-                    logger.exception("Failed to prune expired agent run events")
             await asyncio.sleep(settings.agent_waiting_input_sweep_interval_seconds)
 
+    async def _prune_events(self) -> None:
+        while True:
+            interval = settings.agent_event_prune_interval_seconds
+            session_service._sessions.trim()
+            if settings.agent_run_event_retention_seconds and not lifecycle_service.draining:
+                try:
+                    for _ in range(RUN_EVENT_PRUNE_BATCHES_PER_SWEEP):
+                        if lifecycle_service.draining:
+                            break
+                        deleted = await durable_io(store_service.prune_expired_agent_run_events)
+                        if not deleted:
+                            break
+                        metrics.count("events_pruned", deleted)
+                        await asyncio.sleep(0)
+                    else:
+                        # 积压时继续分批追赶，主动让出写入机会。
+                        interval = 0.05
+                except Exception:
+                    metrics.count("prune_errors")
+                    logger.exception("Failed to prune expired agent run events")
+            await asyncio.sleep(interval)
+
+    async def metrics_snapshot(self) -> dict:
+        cluster = {}
+        subscribers = sum(len(state.subscribers) for state in self._runs.values())
+        if settings.clustered:
+            from app.cluster.dispatch import stats
+            from app.cluster.streams import streams
+            cluster = await durable_io(stats)
+            subscribers += streams.subscribers
+        return {"cluster": cluster, "active": len(self._runs), "admitting": len(self._chat_admissions) + len(self._resume_admissions),
+                "subscribers": subscribers,
+                "oldest_expired_replay": await durable_io(store_service.oldest_expired_replay)}
+
     async def _record_run_failure(self, run_id: str, *, message: str, interrupt_point: str) -> None:
+        if settings.clustered:
+            # 不能从本地重试列表丢失原租约身份。未提交的失败由调度器按过期时间回收。
+            await durable_io(store_service.fail_agent_run, run_id, message=message, interrupt_point=interrupt_point)
+            return
         # 仅记录本进程已知停止执行的 run；其他进程的运行不能由内存是否存在判定。
         self._pending_run_failures[run_id] = (message, interrupt_point)
         await self._retry_run_failure(run_id)
@@ -166,6 +207,7 @@ class AgentRunService:
 
     def _check_run_capacity(self) -> None:
         if len(self._runs) + len(self._chat_admissions) + len(self._resume_admissions) >= settings.max_concurrent_agent_runs:
+            metrics.count("admission_rejected")
             raise AgentRunCapacity("当前 Agent 已达到运行并发上限，请稍后重试。")
 
     @asynccontextmanager
@@ -197,6 +239,8 @@ class AgentRunService:
         parent_run_id: str | None = None,
         agent_kind: str = "main",
         idempotency_key: str | None = None,
+        requested_network: bool | None = None,
+        register_child: Callable[[str], None] | None = None,
         visible_user_message: bool = True,
         user_message_kind: str = "user",
         emit_started: bool = False,
@@ -204,58 +248,79 @@ class AgentRunService:
         on_admitted: Callable[[str, int], None] | None = None,
         on_admitted_async: Callable[[str, int], Awaitable[None]] | None = None,
     ) -> str:
-        admitted_at = asyncio.get_running_loop().time()
+        admitted_at = perf_counter()
         async with self._admit_chat(session.session_id, replayable=on_admitted is not None):
             # 内存状态只覆盖当前进程；数据库状态是跨进程、跨重启的最终并发护栏。
-            active = await asyncio.to_thread(store_service.get_active_agent_run_for_session, session.session_id)
+            # 集群在事务中用唯一约束抢占会话，避免先读再写破坏幂等重放。
+            active = None if settings.clustered else await asyncio.to_thread(
+                store_service.get_active_agent_run_for_session, session.session_id)
             if active is not None and active["run_id"] in self._pending_run_failures:
                 await self._retry_run_failure(active["run_id"])
                 active = await asyncio.to_thread(store_service.get_active_agent_run_for_session, session.session_id)
             if active is not None:
                 raise AgentRunBusy("当前会话已有执行中的任务，请等待当前任务结束后再继续。")
-            if before_admission is not None:
+            if before_admission is not None and not settings.clustered:
                 await durable_io(before_admission)
 
             run_id = f"run_{uuid.uuid4().hex}"
-            started_at = _utcnow_iso()
-            session.active_run_view = {
-                "run_id": run_id,
-                "session_id": session.session_id,
-                "status": "running",
-                "started_at": started_at,
-                "updated_at": started_at,
-                "assistant": {
-                    "id": f"live-{run_id}",
-                    "role": "assistant",
-                    "blocks": [],
-                    "elapsedMs": None,
-                    "streaming": True,
-                    "response_started_at": None,
-                },
-            }
+            session.active_run_view = self.new_view(run_id, session.session_id, _utcnow_iso())
+            reserved = None
             try:
-                await durable_io(
-                    store_service.create_agent_run,
-                    run_id=run_id, session_id=session.session_id, conversation_id=session.conversation_id,
-                    parent_run_id=parent_run_id, agent_kind=agent_kind, trace_id=run_id, status="running",
-                    request={"message": message, "client_message_id": client_message_id,
-                             "reasoning_effort": reasoning_effort, "idempotency_key": idempotency_key},
-                    idempotency_key=idempotency_key,
-                )
+                if settings.clustered:
+                    from app.cluster import dispatch
+                    inputs = dict(message=message, replace_last_user_message=replace_last_user_message,
+                                  client_message_id=client_message_id, reasoning_effort=reasoning_effort,
+                                  visible_user_message=visible_user_message, user_message_kind=user_message_kind,
+                                  emit_started=emit_started)
+                    # 无回调且会话内容未变化时直接引用已提交快照。数据库在入队事务内再次核验版本。
+                    revision = None
+                    if (not any((before_admission, on_admitted, on_admitted_async, register_child))
+                            and requested_network in (None, session.allow_network)):
+                        revision = session_service.committed_revision(session)
+                    reserved = await dispatch.admit(run_id, session, inputs, parent_run_id=parent_run_id,
+                                                    kind=agent_kind, key=idempotency_key,
+                                                    requested_network=requested_network, revision=revision)
+                    if reserved != run_id or revision is not None:
+                        metrics.elapsed("admission", admitted_at)
+                        metrics.count("admission_replay" if reserved != run_id else "admission_snapshot_reused")
+                        session.active_run_view = None
+                        return reserved
+                    if requested_network is not None:
+                        session.allow_network = requested_network
+                    if before_admission is not None:
+                        await durable_io(before_admission)
+                else:
+                    await durable_io(
+                        store_service.create_agent_run,
+                        run_id=run_id, session_id=session.session_id, conversation_id=session.conversation_id,
+                        parent_run_id=parent_run_id, agent_kind=agent_kind, trace_id=run_id, status="running",
+                        request={"message": message, "client_message_id": client_message_id,
+                                 "reasoning_effort": reasoning_effort, "idempotency_key": idempotency_key},
+                        idempotency_key=idempotency_key,
+                    )
                 if session.conversation_id:
                     await durable_io(store_service.set_conversation_last_run, session.conversation_id, run_id)
                 if on_admitted is not None:
                     on_admitted(run_id, 0)
                 if on_admitted_async is not None:
                     await on_admitted_async(run_id, 0)
-                await session_service.persist_async(session)
-            except (Exception, asyncio.CancelledError):
+                if settings.clustered:
+                    await session_service.persist_async(session, enqueue=run_id, register_child=register_child)
+                else:
+                    await session_service.persist_async(session)
+            except (Exception, asyncio.CancelledError) as exc:
                 session.active_run_view = None
+                if settings.clustered and not reserved and isinstance(exc, (AgentRunBusy, AgentRunCapacity)):
+                    raise
                 await finish_on_cancel(self._record_run_failure(run_id, message="启动前会话持久化失败",
                                                                 interrupt_point="run_start_persist_failed"))
                 raise
 
-            session.active_run_view["admission_ms"] = round((asyncio.get_running_loop().time() - admitted_at) * 1000)
+            session.active_run_view["admission_ms"] = round((perf_counter() - admitted_at) * 1000)
+            metrics.elapsed("admission", admitted_at)
+            if settings.clustered:
+                session.active_run_view = None
+                return run_id
             task = lifecycle_service.create_task(
                 self._drive_run(
                     run_id,
@@ -293,7 +358,7 @@ class AgentRunService:
         blocking 提问复用原 run，避免产生“旧 run 挂起、新 run 无记录”的双状态。
         非阻塞提问没有挂起 run，则按普通后台 run 建立新记录。
         """
-        active_run = store_service.get_active_agent_run_for_session(session.session_id)
+        active_run = await durable_io(store_service.get_active_agent_run_for_session, session.session_id)
         if blocking is not False and active_run is not None and active_run.get("status") == "waiting_input":
             run_id = str(active_run["run_id"])
             closing = self._runs.get(run_id)
@@ -301,37 +366,34 @@ class AgentRunService:
                 await asyncio.wait({closing.task})
             admission = None
             try:
-                async with self._lock:
+                # 恢复过程需要写快照，只串行化同一会话，避免阻塞无关会话的订阅与收尾。
+                lock = self._session_locks.setdefault(session.session_id, asyncio.Lock())
+                async with lock:
                     if self._session_runs.get(session.session_id) is not None:
                         raise ElicitationResumeConflict("当前会话已有执行中的任务，请等待当前任务结束后再继续。")
                     self._check_run_capacity()
-                    if before_admission is not None:
+                    if before_admission is not None and not settings.clustered:
                         before_admission()
                     timeout = settings.agent_waiting_input_timeout_seconds
-                    resumed_run = store_service.resume_waiting_agent_run(run_id, timeout_seconds=timeout)
+                    if settings.clustered:
+                        from app.cluster import dispatch
+                        inputs = dict(message=resume_message, client_message_id=client_message_id,
+                                      reasoning_effort=reasoning_effort, visible_user_message=False,
+                                      user_message_kind="elicitation_resume")
+                        reserved = await dispatch.admit(run_id, session, inputs, resume_timeout=timeout)
+                        resumed_run = active_run if reserved else None
+                    else:
+                        resumed_run = store_service.resume_waiting_agent_run(run_id, timeout_seconds=timeout)
                     if resumed_run is None:
                         self._expire_waiting_run(run_id, session.session_id, timeout)
                         raise ElicitationResumeConflict("该问题已处理、停止或超时。可刷新会话查看状态，或发送新消息继续。")
 
                     admission = asyncio.Event()
                     self._resume_admissions[run_id] = admission
-                    started_at = _utcnow_iso()
-                    session.active_run_view = {
-                        "run_id": run_id,
-                        "session_id": session.session_id,
-                        "status": "running",
-                        "started_at": started_at,
-                        "updated_at": started_at,
-                        "assistant": {
-                            "id": f"live-{run_id}",
-                            "role": "assistant",
-                            "blocks": [],
-                            "elapsedMs": None,
-                            "streaming": True,
-                            "response_started_at": None,
-                        },
-                    }
+                    session.active_run_view = self.new_view(run_id, session.session_id, _utcnow_iso())
                     try:
+                        if before_admission is not None and settings.clustered:
+                            await durable_io(before_admission)
                         if on_admitted is not None:
                             on_admitted(run_id, int(resumed_run["event_cursor"]))
                         await session_service.persist_async(session)
@@ -371,6 +433,11 @@ class AgentRunService:
                             interrupt_point="resume_event_publish_failed",
                         )
                     raise
+
+                if settings.clustered:
+                    session.active_run_view = None
+                    await durable_io(dispatch.ready, run_id, session.ledger_revision)
+                    return run_id, resume_seq
 
                 async with self._lock:
                     if self._session_runs.get(session.session_id) is not None:
@@ -452,7 +519,10 @@ class AgentRunService:
         历史事件由调用方从数据库重放，与队列中的实时事件按 seq 去重。这样长历史
         不会填满有界队列，也避免在锁内等待消费者导致死锁。
         """
-        queue: asyncio.Queue[AgentEvent | None] = asyncio.Queue(maxsize=HOST_EVENT_QUEUE_LIMIT)
+        if settings.clustered:
+            from app.cluster.streams import streams
+            return await streams.subscribe(run_id, after_seq, self._event_from_row)
+        queue = EventQueue(maxsize=HOST_EVENT_QUEUE_LIMIT)
         while True:
             async with self._lock:
                 state = self._runs.get(run_id)
@@ -470,14 +540,28 @@ class AgentRunService:
             raise RuntimeError("目标运行不存在。")
         return queue, False
 
-    def list_events_after(self, run_id: str, after_seq: int) -> list[AgentEvent]:
+    def list_events_after(self, run_id: str, after_seq: int, limit: int = 100_000) -> list[AgentEvent]:
         run = store_service.get_agent_run(run_id)
         if run is None:
             raise RuntimeError("目标运行不存在。")
         return [
             self._event_from_row(run_id, str(run["session_id"]), row)
-            for row in store_service.list_agent_run_events(run_id, after_seq=after_seq, limit=100_000, require_replay=True)
+            for row in store_service.list_agent_run_events(run_id, after_seq=after_seq, limit=limit, require_replay=True)
         ]
+
+    async def replay_pages(self, run_id: str, cursor: int):
+        while True:
+            events = await durable_io(self.list_events_after, run_id, cursor, 256)
+            run = await durable_io(store_service.get_agent_run, run_id) or {}
+            if events:
+                last = int(events[-1].seq or 0)
+                if last <= cursor:
+                    raise RuntimeError("Event cursor did not advance")
+                cursor = last
+            run["event_cursor"] = max(int(run.get("event_cursor") or 0), cursor)
+            yield events, run
+            if len(events) < 256 or cursor >= run["event_cursor"]:
+                return
 
     async def replay_events(self, run_id: str, session_id: str, after_seq: int):
         batch_size = 256
@@ -497,6 +581,12 @@ class AgentRunService:
         state = self._runs.get(run_id)
         if state is not None and state.task is not None and not state.task.done():
             await asyncio.wait({state.task})
+        if settings.clustered:
+            while True:
+                run = await durable_io(self.get_run_view, run_id) or {}
+                if run.get("status") not in {"queued", "running"}:
+                    return run
+                await asyncio.sleep(0.25)
         return self.get_run_view(run_id) or {}
 
     @staticmethod
@@ -506,7 +596,7 @@ class AgentRunService:
         subtype = payload.get("subtype")
         status = run.get("status")
         if subtype == "awaiting_user_input":
-            return seq < int(run.get("event_cursor") or 0) or status == "running"
+            return seq < int(run.get("event_cursor") or 0) or status in {"queued", "running"}
         # 超时现在原子关闭 run；只兼容仍标记为 active 的历史记录。
         return subtype == "timeout" and status in store_service.ACTIVE_AGENT_RUN_STATUSES
 
@@ -517,6 +607,10 @@ class AgentRunService:
         if expected_run_id is not None and expected_run_id != run_id:
             target = store_service.get_agent_run(expected_run_id)
             return {"success": True, "run_id": expected_run_id, "status": target["status"] if target else "failed"}
+        if settings.clustered and active is not None and active["status"] in {"queued", "running"}:
+            run = await self.cancel_run(session, str(run_id))
+            status = run.get("status")
+            return {"success": True, "run_id": run_id, "status": "stopped" if status == "cancelled" else status}
         if active is not None and active["status"] == "waiting_input":
             waiting_run_id = str(active["run_id"])
             cancelled = store_service.cancel_orphan_agent_run(waiting_run_id, waiting_only=True)
@@ -571,9 +665,17 @@ class AgentRunService:
         run = self.get_run_view(run_id)
         if run and str(run.get("status")) not in {"queued", "running", "waiting_input"}:
             return run
+        if settings.clustered and run and run["status"] in {"queued", "running"}:
+            from app.cluster import dispatch
+            await durable_io(dispatch.cancel, run_id)
+            try:
+                async with asyncio.timeout(grace_seconds):
+                    return await self.wait_for_run(run_id)
+            except TimeoutError:
+                raise AgentRunBusy("取消请求已保存，正在等待执行节点确认") from None
         if state is None or state.task is None or state.task.done():
             if run is not None:
-                cancelled_run = store_service.cancel_orphan_agent_run(run_id)
+                cancelled_run = store_service.cancel_orphan_agent_run(run_id, waiting_only=settings.clustered)
                 if cancelled_run is None:
                     return self.get_run_view(run_id)
                 return self.get_run_view(str(cancelled_run["run_id"]))
@@ -618,6 +720,10 @@ class AgentRunService:
         return run
 
     async def unsubscribe(self, run_id: str, queue: asyncio.Queue[AgentEvent | None]) -> None:
+        if settings.clustered:
+            from app.cluster.streams import streams
+            streams.unsubscribe(run_id, queue)
+            return
         async with self._lock:
             state = self._runs.get(run_id)
             if state is None:
@@ -625,8 +731,40 @@ class AgentRunService:
             state.subscribers.discard(queue)
 
     def get_active_run_view(self, session: AgentSession) -> dict[str, Any] | None:
+        if settings.clustered and not session.active_run_view:
+            run = store_service.get_active_agent_run_for_session(session.session_id)
+            if not run or run["status"] == "waiting_input":
+                return None
+            # API 无本地执行者。用独立投影回放读取时的高水位，后续增量仍按 seq 恢复。
+            rid = run["run_id"]
+            projection = AgentSession(session.session_id)
+            projection.active_run_view = self.new_view(rid, session.session_id, run["started_at"] or run["created_at"])
+            cursor = 0
+            while cursor < run["event_cursor"]:
+                page = store_service.list_agent_run_events(
+                    rid, after_seq=cursor, limit=min(256, run["event_cursor"] - cursor), require_replay=True)
+                if not page:
+                    break
+                for row in page:
+                    event = self._event_from_row(rid, session.session_id, row)
+                    cursor = int(event.seq)
+                    if event.type == "run_status_changed" and event.payload.get("reason") == "elicitation_resumed":
+                        projection.active_run_view = self.new_view(rid, session.session_id, event.timestamp)
+                    elif event.type != "completed":
+                        self._apply_event_to_active_view(projection, event)
+            projection.active_run_view.update(last_seq=cursor, status=run["status"])
+            return projection.active_run_view
         with self._view_lock:
             return copy.deepcopy(session.active_run_view)
+
+    @staticmethod
+    def new_view(run_id: str, session_id: str, started_at: str) -> dict:
+        return {
+            "run_id": run_id, "session_id": session_id, "status": "running",
+            "started_at": started_at, "updated_at": started_at,
+            "assistant": {"id": f"live-{run_id}", "role": "assistant", "blocks": [],
+                          "elapsedMs": None, "streaming": True, "response_started_at": None},
+        }
 
     def get_answerable_elicitation(self, session: AgentSession):
         state = runtime_state_service.get_elicitation(session)
@@ -636,6 +774,9 @@ class AgentRunService:
         return state
 
     def get_session_run_id(self, session_id: str) -> str | None:
+        if settings.clustered:
+            run = store_service.get_active_agent_run_for_session(session_id)
+            return run["run_id"] if run else None
         return self._session_runs.get(session_id)
 
     async def _drive_run(
@@ -650,6 +791,7 @@ class AgentRunService:
         visible_user_message: bool = True,
         user_message_kind: str = "user",
         emit_started: bool = False,
+        resume_checkpoint: dict | None = None,
     ) -> None:
         terminal_event = None
         final_notice = None
@@ -665,6 +807,8 @@ class AgentRunService:
                 reasoning_effort=reasoning_effort,
                 visible_user_message=visible_user_message,
                 user_message_kind=user_message_kind,
+                **({"resume_checkpoint": resume_checkpoint, "persist_user_message": False}
+                   if resume_checkpoint else {}),
             ):
                 if event.type == "completed":
                     # 清理完成后再发布终态，避免前端立即续聊撞上旧运行。
@@ -692,6 +836,17 @@ class AgentRunService:
         self, run_id: str, session: AgentSession, terminal_event: AgentEvent | None, final_notice: AgentEvent | None,
     ) -> None:
         try:
+            verify_snapshot = False
+            if (settings.clustered and final_notice is None and terminal_event is not None
+                    and terminal_event.payload.get("subtype") == "success"
+                    and (revision := session_service.committed_revision(session)) is not None):
+                seq = await self._publish(run_id, terminal_event, session=session, committed_revision=revision)
+                if seq is not None:
+                    session.finish_run(run_id)
+                    metrics.count("terminal_snapshot_reused")
+                    return
+                # 条件提交未命中可能是数据库修订已变化，不能再只依据内存指纹跳过校验。
+                verify_snapshot = True
             if final_notice is not None:
                 try:
                     await self._publish(run_id, final_notice, session=session)
@@ -711,16 +866,24 @@ class AgentRunService:
             finalize_replay = False
             try:
                 from app.services.context.history_store import history_store
-                await durable_io(history_store.recover_attempts, session, include_run_id=run_id)
-                if self._status_for_event(terminal_event) in {"failed", "cancelled", "timed_out"}:
-                    self._persist_aborted_projection(session, run_id, terminal_event)
-                await durable_io(self._finalize_transcript, session)
+                if settings.clustered:
+                    await durable_io(self._restore_final_history, session, run_id, terminal_event)
+                else:
+                    await durable_io(history_store.recover_attempts, session, include_run_id=run_id)
+                    if self._status_for_event(terminal_event) in {"failed", "cancelled", "timed_out"}:
+                        self._persist_aborted_projection(session, run_id, terminal_event)
+                    await durable_io(self._finalize_transcript, session)
                 finalize_replay = True
             except Exception:
                 logger.exception("Failed to finalize transcript for agent run %s", run_id)
             session.finish_run(run_id)
             try:
-                await session_service.persist_async(session)
+                # 模型轮次已提交且恢复未改变账本时，无须为了访问时间再写一次全量快照。
+                if verify_snapshot or not (settings.clustered and finalize_replay
+                                           and session_service.committed_revision(session)):
+                    await session_service.persist_async(session)
+                else:
+                    metrics.count("final_snapshot_reused")
             except Exception:
                 logger.exception("Failed to persist session after agent run %s", run_id)
                 finalize_replay = False
@@ -759,17 +922,19 @@ class AgentRunService:
 
     async def _publish(
         self, run_id: str, event: AgentEvent, *, session: AgentSession | None = None,
-        finalize_replay: bool = False,
+        finalize_replay: bool = False, committed_revision: int | None = None,
     ) -> int | None:
         # 已入队的发布在取消时也要完成提交与投影，避免留下游标空洞。
         lock = self._publish_locks.get(run_id)
         if lock is None:
             lock = self._publish_locks[run_id] = asyncio.Lock()
         async with lock:
-            return await finish_on_cancel(self._commit_and_publish(run_id, event, session, finalize_replay))
+            return await finish_on_cancel(self._commit_and_publish(
+                run_id, event, session, finalize_replay, committed_revision))
 
     async def _commit_and_publish(
         self, run_id: str, event: AgentEvent, session: AgentSession | None, finalize_replay: bool,
+        committed_revision: int | None = None,
     ) -> int | None:
         subscribers: list[asyncio.Queue[AgentEvent | None]] = []
         event.run_id = run_id
@@ -783,18 +948,27 @@ class AgentRunService:
             if event.type == "error"
             else None
         )
-        event.seq = await durable_io(
-            store_service.append_agent_run_event,
-            run_id=run_id,
-            event_type=event.type,
-            payload={**copy.deepcopy(event.payload), "_runtime_envelope": {key: getattr(event, key) for key in self._ENVELOPE_FIELDS}},
-            status=status,
-            result=result,
-            error=error,
-            finalize_replay=finalize_replay,
-        )
+        payload = {**copy.deepcopy(event.payload),
+                   "_runtime_envelope": {key: getattr(event, key) for key in self._ENVELOPE_FIELDS}}
+        if committed_revision is not None:
+            from app.cluster.database import current_lease
+            from app.cluster.events import complete_snapshot
+            lease = current_lease.get()
+            if not lease or lease.run_id != run_id or status != "completed":
+                return None
+            event.seq = await complete_snapshot(lease, committed_revision, payload)
+        else:
+            event.seq = await self._writer.append(
+                run_id=run_id, event_type=event.type, payload=payload, status=status,
+                result=result, error=error, finalize_replay=finalize_replay,
+            )
         if event.seq is None:
             return None
+        if settings.clustered:
+            elapsed = max(0, (datetime.now(timezone.utc).timestamp() - event.timestamp.timestamp()) * 1000)
+            metrics.observe_ms("event_durable", elapsed)
+            if status is not None:
+                metrics.observe_ms("terminal_durable", elapsed)
         published_seq = event.seq
         event.event_id = f"{run_id}:{published_seq}"
         current_session = session or session_service._sessions.get(event.session_id)
@@ -816,6 +990,7 @@ class AgentRunService:
             try:
                 queue.put_nowait(event)
             except asyncio.QueueFull:
+                metrics.count("slow_subscriber_disconnects")
                 async with self._lock:
                     state = self._runs.get(run_id)
                     if state is not None:
@@ -857,11 +1032,7 @@ class AgentRunService:
 
     @staticmethod
     def _close_queue_after_overflow(queue: asyncio.Queue[AgentEvent | None]) -> None:
-        try:
-            queue.get_nowait()
-            queue.put_nowait(None)
-        except (asyncio.QueueEmpty, asyncio.QueueFull):
-            pass
+        disconnect(queue)
 
     def _active_elapsed_ms(self, session: AgentSession) -> int:
         active_view = session.active_run_view or {}
@@ -906,6 +1077,16 @@ class AgentRunService:
         elif event.type == "completed":
             assistant["streaming"] = False
             assistant["elapsedMs"] = int(payload.get("elapsed_ms") or self._active_elapsed_ms(session))
+
+    def _restore_final_history(self, session, run_id, event):
+        from app.cluster.database import unit_of_work
+        from app.services.context.history_store import history_store
+
+        with unit_of_work():
+            history_store.recover_attempts(session, include_run_id=run_id)
+            if self._status_for_event(event) in {"failed", "cancelled", "timed_out"}:
+                self._persist_aborted_projection(session, run_id, event)
+            self._finalize_transcript(session)
 
     def _finalize_transcript(self, session: AgentSession) -> None:
         # 所有展示端从同一分支读取，运行快照只用于增量恢复。

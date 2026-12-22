@@ -292,7 +292,8 @@ def test_host_run_event_stream_pushes_live_events_and_cleans_subscription(
         assert after_seq == 0
         return queue, True
 
-    def list_events_after(run_id, after_seq):
+    def list_events_after(run_id, after_seq, limit):
+        assert limit == 256
         assert run_id == "run_stream_live"
         assert after_seq == 0
         return []

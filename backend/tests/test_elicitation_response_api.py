@@ -131,7 +131,8 @@ def test_blocking_resume_replays_only_events_after_resume_point(tmp_path, monkey
     async def fake_resume(*args, **kwargs):
         return "run_replay", 17
 
-    def fake_list_events_after(run_id, after_seq):
+    def fake_list_events_after(run_id, after_seq, limit):
+        assert limit == 256
         assert run_id == "run_replay"
         assert after_seq == 16
         return [event for event in events if event.seq is not None and event.seq > after_seq]

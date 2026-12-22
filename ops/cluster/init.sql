@@ -1,0 +1,5 @@
+\getenv app_password RUNTIME_PASSWORD
+CREATE ROLE runtime LOGIN PASSWORD :'app_password';
+CREATE DATABASE runtime OWNER runtime;
+REVOKE ALL ON DATABASE runtime FROM PUBLIC;
+GRANT CONNECT, TEMPORARY ON DATABASE runtime TO runtime;

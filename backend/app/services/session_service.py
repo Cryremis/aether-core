@@ -17,13 +17,14 @@ import time
 import threading
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from weakref import WeakValueDictionary
 
 from app.core.config import settings
 from app.sandbox.manager import sandbox_manager
 from app.services.context.bootstrap import configure_context_runtime
 from app.services.durable_io import durable_io
+from app.services.session_cache import SessionCache
 from app.services.session_types import AgentSession
 from app.services.session_identity import IDENTITY_FIELDS, identity_updates
 from app.services.store import store_service
@@ -39,8 +40,8 @@ class SessionService:
     """管理会话上下文与共享 Workspace 的引用关系。"""
 
     def __init__(self) -> None:
-        self._sessions: dict[str, AgentSession] = {}
-        self._metadata_locks: dict[str, threading.RLock] = {}
+        self._sessions = SessionCache()
+        self._metadata_locks = WeakValueDictionary()
         self._metadata_locks_guard = threading.Lock()
         self._async_writes = WeakValueDictionary()
 
@@ -57,10 +58,42 @@ class SessionService:
         with self._metadata_lock(resolved_id):
             return self._get_or_create_locked(resolved_id, workspace_id, role=role, parent_session_id=parent_session_id)
 
+    def load_claim(self, session_id: str, workspace_id: str) -> AgentSession:
+        """执行者只读取已提交的绑定，不能在恢复时创建、覆盖或迁移工作区。"""
+        from app.cluster.database import unit_of_work
+        from app.services.context.history_store import history_store
+
+        with self._metadata_lock(session_id):
+            with unit_of_work() as tx:
+                binding = tx.execute("""SELECT w.owner_session_id,s.revision,s.payload,row_to_json(c) AS conversation,
+                      EXISTS (SELECT FROM context_attempts a WHERE a.session_id=m.session_id AND a.committed=0)
+                        AS pending
+                      FROM workspace_members m
+                    JOIN agent_workspaces w ON w.workspace_id=m.workspace_id
+                      JOIN context_snapshots s ON s.session_id=m.session_id
+                      LEFT JOIN conversations c ON c.session_id=m.session_id
+                    WHERE m.session_id=? AND w.workspace_id=?""", (session_id, workspace_id)).fetchone()
+                if not binding:
+                    raise RuntimeError("Missing workspace binding or checkpoint")
+                payload = history_store.materialize_snapshot(tx, session_id, binding)
+                session = self._restore_metadata(session_id, payload, binding["conversation"],
+                                                 recover_attempts=binding["pending"])
+                if session.workspace_id != workspace_id:
+                    raise RuntimeError("Missing or changed workspace binding")
+            session.workspace = workspace_service.resolve_workspace(workspace_id, binding[0] or session_id)
+            self._sessions[session_id] = session
+            return session
+
     def _get_or_create_locked(self, session_id: str, workspace_id: str | None, *,
                               role: str, parent_session_id: str | None) -> AgentSession:
-        if session_id and session_id in self._sessions:
-            session = self._sessions[session_id]
+        session = self._sessions.get(session_id)
+        if settings.clustered and session and not session.current_run_id():
+            with store_service._connect() as conn:
+                row = conn.execute("SELECT revision FROM context_snapshots WHERE session_id=?", (session_id,)).fetchone()
+            if not row or session.ledger_revision != row[0]:
+                self._sessions.pop(session_id, None)
+                session = None
+        if session is not None:
             if workspace_id and session.workspace_id != workspace_id:
                 raise ValueError("会话已绑定到另一个 Workspace")
             if self._reconcile_identity(session):
@@ -117,7 +150,8 @@ class SessionService:
             workspace_record.get("owner_session_id") or new_id,
         )
         self._sessions[new_id] = session
-        self._write_metadata(session)
+        if not settings.clustered or not session.ledger_revision:
+            self._write_metadata(session)
         return session
 
     def _reconcile_identity(self, session: AgentSession) -> bool:
@@ -243,7 +277,8 @@ class SessionService:
         store_service.touch_workspace_session(session.session_id)
         self._write_metadata(session)
 
-    async def persist_async(self, session: AgentSession) -> None:
+    async def persist_async(self, session: AgentSession, *, enqueue: str | None = None,
+                            register_child: Callable[[str], None] | None = None) -> None:
         key = (asyncio.get_running_loop(), session.session_id)
         lock = self._async_writes.get(key)
         if lock is None:
@@ -252,7 +287,27 @@ class SessionService:
             session.touch()
             # 后台线程只读取冻结的 payload，不能遍历仍在更新的 AgentSession。
             generation, payload = self._freeze_metadata(session)
-            await durable_io(self._persist_snapshot, session, payload, generation)
+            if settings.clustered:
+                await durable_io(self._commit_cluster, session, payload, generation, enqueue, register_child)
+            else:
+                await durable_io(self._persist_snapshot, session, payload, generation)
+
+    def _commit_cluster(self, session, payload, generation, enqueue, register_child):
+        from app.cluster.database import unit_of_work
+        from app.cluster.dispatch import ready
+
+        with self._metadata_lock(session.session_id):
+            try:
+                with unit_of_work():
+                    self._persist_snapshot(session, payload, generation)
+                    if enqueue:
+                        if register_child:
+                            register_child(enqueue)
+                        ready(enqueue, session.ledger_revision)
+            except Exception:
+                # 事务失败时内存版本可能领先于账本，强制下一次请求从已提交版本重建。
+                self.evict_cached_session(session.session_id)
+                raise
 
     def _persist_snapshot(self, session: AgentSession, payload: dict, generation: int) -> None:
         with self._metadata_lock(session.session_id):
@@ -325,10 +380,10 @@ class SessionService:
         from app.services.context.history_store import history_store
         metadata_path = self._metadata_path(session_id)
         payload = history_store.snapshot(session_id)
-        if payload is None and not metadata_path.exists():
+        if payload is None and (settings.clustered or not metadata_path.exists()):
             return None
         conversation = store_service.get_conversation_by_session(session_id)
-        if payload is not None and metadata_path.exists():
+        if not settings.clustered and payload is not None and metadata_path.exists():
             try:
                 disk_payload = json.loads(metadata_path.read_text(encoding="utf-8"))
             except (json.JSONDecodeError, UnicodeDecodeError):
@@ -338,11 +393,17 @@ class SessionService:
                 identity_updates(session_id, disk_payload, conversation)
         if payload is None:
             payload = json.loads(metadata_path.read_text(encoding="utf-8"))
+        return self._restore_metadata(session_id, payload, conversation)
+
+    def _restore_metadata(self, session_id, payload, conversation, *, recover_attempts=True) -> AgentSession:
+        from app.services.context.history_store import history_store
+
         # 账本快照优先于 JSON，必须在迁移、恢复与历史重建之前统一身份。
         payload.update(identity_updates(session_id, payload, conversation))
         if int(payload.get("message_schema_version", 1)) > 3:
             raise RuntimeError("当前版本不能读取更新版本的会话格式，拒绝降级写入")
         if int(payload.get("message_schema_version", 1)) < 3:
+            metadata_path = self._metadata_path(session_id)
             # 迁移前先归档原始文件和消息；重复加载不会覆盖已有备份。
             if metadata_path.exists():
                 original = metadata_path.read_bytes()
@@ -411,8 +472,11 @@ class SessionService:
             active_run_view=payload.get("active_run_view"),
         )
         from app.services.context.message_adapter import context_message_adapter
+        if settings.clustered:
+            session.admission_fingerprint = self._admission_fingerprint(payload)
         context_message_adapter.normalize_session(session)
-        history_store.recover_attempts(session)
+        if recover_attempts:
+            history_store.recover_attempts(session)
         # 展示历史独立于模型活动窗口；刷新或重启后也从当前分支归档重建。
         session.transcript = transcript_service.build_session_transcript(session)
         session.transcript_revision = session.ledger_revision
@@ -445,6 +509,21 @@ class SessionService:
     def _freeze_metadata(self, session: AgentSession) -> tuple[int, dict[str, Any]]:
         with _checkpoint_capture_lock:
             return next(_checkpoint_generations), copy.deepcopy(self._metadata_payload(session))
+
+    @staticmethod
+    def _admission_fingerprint(payload: dict) -> bytes:
+        # 原地编辑历史、工具权限或配置都必须重新保存。访问时间由 workspace_members 维护。
+        body = {key: value for key, value in payload.items()
+                if key not in {"last_access", "ledger_revision", "_branch_pending", "active_run_view"}}
+        return hashlib.sha256(json.dumps(body, ensure_ascii=False, sort_keys=True,
+                                         separators=(",", ":")).encode()).digest()
+
+    def committed_revision(self, session: AgentSession) -> int | None:
+        if not session.ledger_revision or not session.admission_fingerprint or session.branch_pending:
+            return None
+        if self._admission_fingerprint(self._metadata_payload(session)) == session.admission_fingerprint:
+            return session.ledger_revision
+        return None
 
     @staticmethod
     def _metadata_payload(session: AgentSession) -> dict[str, Any]:
@@ -496,12 +575,6 @@ class SessionService:
             "active_run_view": None,
         }
     def _commit_metadata(self, session: AgentSession, payload: dict, generation: int) -> None:
-        metadata_path = self._metadata_path(session.session_id)
-        metadata_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary_path = metadata_path.with_name(
-            f"{metadata_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
-        )
-
         # 账本是恢复来源，磁盘 JSON 是兼容投影。版本冲突时不覆盖较新的投影。
         from app.services.context.history_store import history_store
         session.ledger_revision = history_store.capture(session.session_id, payload, expected_revision=session.ledger_revision)
@@ -511,6 +584,16 @@ class SessionService:
         session.checkpoint_generation = generation
         payload["ledger_revision"] = session.ledger_revision
         serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        self._sessions.resize(session.session_id, session, len(serialized.encode("utf-8")))
+        if settings.clustered:
+            # 集群只读写版本化账本，避免多个主机覆盖同一 JSON 投影。
+            session.admission_fingerprint = self._admission_fingerprint(payload)
+            return
+        metadata_path = self._metadata_path(session.session_id)
+        metadata_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary_path = metadata_path.with_name(
+            f"{metadata_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        )
         try:
             temporary_path.write_text(serialized, encoding="utf-8")
             for attempt in range(20):

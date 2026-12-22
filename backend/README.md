@@ -2,6 +2,14 @@
 
 AetherCore 后端服务。
 
+## 运行模式
+
+默认使用 `RUNTIME_ROLE=standalone`，一个 SQLite 文件只能启动一个 API 进程。原有端口和 Docker 沙箱策略不变。
+
+预生产集群采用 PostgreSQL，API、Worker、Scheduler 按角色启动。安装 `python -m pip install -e ".[cluster]"`，参考[集群环境示例](.env.cluster.example)和[部署、迁移、验收与回滚手册](../docs/runtime-rollout.md)。集群迁移需独立执行。已有业务写入后不能直接切回旧 SQLite 备份。
+
+使用 [Compose 灰度发布工具](../ops/cluster/README.md) 构建镜像、执行隔离验证与发布预检。集群 schema v3 默认关闭新 Run，完成租户配置和预检后显式放量。生产模板只在本机回环地址发布 18100 入口和 19100 监控端口。
+
 ## Skill 详情与市场发布者
 
 `GET /api/v1/agent/skills/preview` 根据已授权会话、Skill 名称和来源读取文件清单与 `SKILL.md`。市场使用 `GET /api/v1/extensions/{entry_id}/preview`，可用 `version` 选择已发布版本。两个接口都可以通过 `file_path` 请求单个包内文本文件。市场安装接口接受可选 `version`，省略时使用当前版本。

@@ -173,6 +173,21 @@ class AgentEngine:
     def _build_runtime_state_sections(self, session: AgentSession) -> list[str]:
         return runtime_state_service.build_runtime_context_sections(session)
 
+    @staticmethod
+    def _initial_snapshots(session):
+        from app.cluster.database import unit_of_work
+
+        with unit_of_work():
+            board = runtime_state_service.get_workboard(session)
+            elicitation = runtime_state_service.get_elicitation(session)
+        return board, file_service.list_sidebar_files(session), elicitation
+
+    def _turn_context(self, session):
+        from app.cluster.database import unit_of_work
+
+        with unit_of_work():
+            destroyed = store_service.list_destroyed_subagent_ids_for_session(session.session_id)
+            return destroyed, self._build_runtime_state_sections(session)
 
     def _extract_llm_error_message(self, exc: httpx.HTTPStatusError) -> str:
         response = exc.response
@@ -393,6 +408,7 @@ class AgentEngine:
         replace_last_user_message: bool = False, client_message_id: str | None = None,
         persist_user_message: bool = True, visible_user_message: bool = True,
         user_message_kind: str = "user", reasoning_effort: str | None = None,
+        resume_checkpoint: dict | None = None,
     ) -> AsyncGenerator:
         started = time.perf_counter()
         run_id = run_id or f"run_{uuid.uuid4().hex}"
@@ -415,7 +431,8 @@ class AgentEngine:
             async for event in self._stream_chat(session, message, persisted_assistant_blocks=items, run_id=run_id,
                 replace_last_user_message=replace_last_user_message, client_message_id=client_message_id,
                 persist_user_message=persist_user_message, visible_user_message=visible_user_message,
-                user_message_kind=user_message_kind, reasoning_effort=reasoning_effort):
+                user_message_kind=user_message_kind, reasoning_effort=reasoning_effort,
+                resume_checkpoint=resume_checkpoint):
                 timeline.apply(items, event)
                 yield event
         except _RunAborted:
@@ -546,9 +563,13 @@ class AgentEngine:
         visible_user_message: bool = True,
         user_message_kind: str = "user",
         reasoning_effort: str | None = None,
+        resume_checkpoint: dict | None = None,
     ) -> AsyncGenerator:
         started_at = time.perf_counter()
         started_at_iso = datetime.now(timezone.utc).isoformat()
+        if resume_checkpoint:
+            started_at_iso = resume_checkpoint["started_at"]
+            started_at -= max(0, time.time() - datetime.fromisoformat(started_at_iso).timestamp())
         response_started_at: float | None = None
         response_started_at_iso: str | None = None
         visible_started_emitted = False
@@ -556,8 +577,11 @@ class AgentEngine:
         session.begin_run(run_id)
         from app.services.context.history_store import history_store
         from app.services.cross_chat_service import cross_chat_service
+        if resume_checkpoint:
+            session.get_run(run_id).started_at = datetime.fromisoformat(started_at_iso).timestamp()
         await durable_io(self._recover_interrupted_tool_calls, session)
-        request_turn_index = self._next_turn_index(session)
+        request_turn_index = (resume_checkpoint["turn_index"] if resume_checkpoint
+                              else self._next_turn_index(session))
         run_view = session.active_run_view or {}
         admission_ms = run_view.get("admission_ms", 0) + run_view.get("scheduled_queue_ms", 0)
         session.get_run(run_id).turn_index = request_turn_index
@@ -659,6 +683,8 @@ class AgentEngine:
         from app.services.context.provider_adapters import binding
         from app.services.context.epoch import rebase_context
         current_binding = binding(llm_runtime)
+        if resume_checkpoint and session.provider_binding != current_binding:
+            raise RuntimeError("模型配置已变更，无法继续原请求")
         if session.provider_binding != current_binding:
             if (session.provider_binding or llm_runtime.api_format != "openai-compatible") and any(m.get("role") == "assistant" for m in session.messages):
                 await session_service.persist_async(session)
@@ -681,20 +707,26 @@ class AgentEngine:
         last_tool_fingerprint: str | None = None
         stall_rounds = 0
         max_turns = settings.agent_max_turns if settings.agent_max_turns > 0 else None
+        if settings.clustered:
+            board, files, elicitation = await durable_io(self._initial_snapshots, session)
+        else:
+            board = runtime_state_service.get_workboard(session)
+            files = file_service.list_sidebar_files(session)
+            elicitation = runtime_state_service.get_elicitation(session)
         yield make_event(
             session,
             "workboard_snapshot",
-            snapshot=runtime_state_service.get_workboard(session).model_dump(mode="json"),
+            snapshot=board.model_dump(mode="json"),
         )
         yield make_event(
             session,
             "files_snapshot",
-            items=[item.model_dump(mode="json") for item in file_service.list_sidebar_files(session)],
+            items=[item.model_dump(mode="json") for item in files],
         )
         yield make_event(
             session,
             "elicitation_snapshot",
-            snapshot=runtime_state_service.get_elicitation(session).model_dump(mode="json"),
+            snapshot=elicitation.model_dump(mode="json"),
         )
 
         def maybe_emit_visible_started() -> dict[str, Any] | None:
@@ -822,9 +854,12 @@ class AgentEngine:
                     message=transcript_service.transcript_item_from_committed_message(steering),
                     preceding_segment=steering.get("preceding_segment"))
 
-            destroyed_subagent_ids = await asyncio.to_thread(store_service.list_destroyed_subagent_ids_for_session,
-                session.session_id
-            )
+            if settings.clustered:
+                destroyed_subagent_ids, runtime_sections = await durable_io(self._turn_context, session)
+            else:
+                destroyed_subagent_ids = await asyncio.to_thread(
+                    store_service.list_destroyed_subagent_ids_for_session, session.session_id)
+                runtime_sections = self._build_runtime_state_sections(session)
             visible_messages = [
                 message
                 for message in session.messages
@@ -833,7 +868,7 @@ class AgentEngine:
             ]
             system_messages, state_tail = await asyncio.to_thread(
                 prompt_service.compile_parts, session, conversation=conversation,
-                runtime_sections=[*self._build_runtime_state_sections(session), tool_surface.listing(direct, deferred)],
+                runtime_sections=[*runtime_sections, tool_surface.listing(direct, deferred)],
             )
             request_tail = [state_tail]
             if llm_runtime.api_format != "openai-compatible":
@@ -941,6 +976,10 @@ class AgentEngine:
                 active.context_tail = copy.deepcopy(request_tail)
                 active.context_tools = copy.deepcopy(tools) if prepared_payload.get("tools") else []
             attempt_started = time.perf_counter()
+            checkpoint = None
+            if (settings.clustered and settings.runtime_recovery_attempts and turn_count == 1
+                    and not (continuation_count or private_results or llm_retry_count or persisted_assistant_blocks)):
+                checkpoint = {"ledger_revision": session.ledger_revision, "turn_index": request_turn_index}
             prefix_audit = await durable_io(history_store.start_attempt, session.session_id, attempt_id, {
                 "purpose": "conversation",
                 "model": llm_runtime.model, "api_format": llm_runtime.api_format,
@@ -965,7 +1004,7 @@ class AgentEngine:
                 "tool_names": llm_client.describe_replay(llm_runtime, prepared_payload)["tool_names"],
                 "tool_catalog_revision": catalog_snapshot.revision,
                 "replay_projection": llm_client.describe_replay(llm_runtime, prepared_payload),
-            }, prefix=request_prefix(prepared_payload, session.provider_binding))
+            }, prefix=request_prefix(prepared_payload, session.provider_binding), checkpoint=checkpoint)
             timing = AttemptTiming(db_overhead_ms=admission_ms + (time.perf_counter() - attempt_started) * 1000)
             admission_ms = 0
             measured_stream = self._stream_llm_until_abort(
@@ -1736,7 +1775,7 @@ class AgentEngine:
                     session.session_id,
                     message_count=len(session.messages),
                 )
-                if last_stop_reason == "stop" and cross_chat_service.has_steering(session, run_id):
+                if last_stop_reason == "stop" and await durable_io(cross_chat_service.has_steering, session, run_id):
                     # 保留已完成的输出。用户的追加输入在下一轮模型请求前按顺序落盘。
                     continue
                 yield make_event(

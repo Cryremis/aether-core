@@ -400,7 +400,8 @@ class CrossChatService:
         if not session.conversation_id:
             return []
         committed = []
-        for delivery in cross_chat_store.steering(session.conversation_id, run_id):
+        deliveries = await durable_io(cross_chat_store.steering, session.conversation_id, run_id)
+        for delivery in deliveries:
             delivery_id = delivery["delivery_id"]
             source = store_service.get_conversation(delivery["source_conversation_id"])
             try:

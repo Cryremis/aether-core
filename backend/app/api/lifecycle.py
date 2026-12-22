@@ -37,6 +37,17 @@ async def drain(request: DrainRequest, x_aethercore_control: str = Header(defaul
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
+@router.get("/metrics")
+async def runtime_metrics(x_aethercore_control: str = Header(default="")):
+    authorize(x_aethercore_control)
+    from app.services.agent_run_service import agent_run_service
+    from app.services.runtime_metrics import metrics
+    from app.services.session_service import session_service
+
+    return {**metrics.snapshot(), "cache": session_service._sessions.snapshot(),
+            "runs": await agent_run_service.metrics_snapshot()}
+
+
 @router.delete("/drain")
 async def cancel_drain(request: DrainRequest, x_aethercore_control: str = Header(default="")):
     authorize(x_aethercore_control)

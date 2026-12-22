@@ -164,6 +164,8 @@ class HistoryStore:
         encoded_body = self._encode_text(serialized)
         with store_service._connect(independent=True) as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if settings.clustered:
+                conn.lock("snapshot:" + session_id)
             row = conn.execute("SELECT revision,digest FROM context_snapshots WHERE session_id=?", (session_id,)).fetchone()
             revision = int(row["revision"]) if row else 0
             if row is None and expected_revision not in (None, 0):
@@ -216,30 +218,33 @@ class HistoryStore:
     def snapshot(self, session_id: str) -> dict[str, Any] | None:
         with store_service._connect(independent=True) as conn:
             conn.execute("BEGIN")
-            if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='context_snapshots'").fetchone():
+            if not settings.clustered and not conn.execute("SELECT 1 FROM sqlite_master WHERE name='context_snapshots'").fetchone():
                 return None
             row = conn.execute("SELECT revision,payload FROM context_snapshots WHERE session_id=?", (session_id,)).fetchone()
             if row is None:
                 return None
-            payload = self._decode(row["payload"])
-            refs = payload.pop("_message_refs", None)
-            if refs is not None:
-                message_schema = payload.pop("_message_schema_version", 3)
-                if message_schema is None:
-                    payload.pop("message_schema_version", None)
-                else:
-                    payload["message_schema_version"] = message_schema
-                messages = conn.execute("""
-                    SELECT record.payload FROM json_each(?) AS ref
-                    LEFT JOIN context_records AS record
-                      ON record.session_id=? AND record.message_id=json_extract(ref.value, '$[0]')
-                       AND record.digest=json_extract(ref.value, '$[1]')
-                    ORDER BY ref.key
-                """, (json.dumps(refs), session_id)).fetchall()
-                if any(message["payload"] is None for message in messages):
-                    raise RuntimeError("会话账本引用了缺失的消息版本")
-                payload["messages"] = [self._decode(message["payload"]) for message in messages]
-            return {**payload, "ledger_revision": int(row["revision"])}
+            return self.materialize_snapshot(conn, session_id, row)
+
+    def materialize_snapshot(self, conn, session_id, row):
+        payload = self._decode(row["payload"])
+        refs = payload.pop("_message_refs", None)
+        if refs is not None:
+            message_schema = payload.pop("_message_schema_version", 3)
+            if message_schema is None:
+                payload.pop("message_schema_version", None)
+            else:
+                payload["message_schema_version"] = message_schema
+            messages = conn.execute("""
+                SELECT record.payload FROM json_each(?) AS ref
+                LEFT JOIN context_records AS record
+                  ON record.session_id=? AND record.message_id=json_extract(ref.value, '$[0]')
+                   AND record.digest=json_extract(ref.value, '$[1]')
+                ORDER BY ref.key
+            """, (json.dumps(refs), session_id)).fetchall() if refs else []
+            if any(message["payload"] is None for message in messages):
+                raise RuntimeError("会话账本引用了缺失的消息版本")
+            payload["messages"] = [self._decode(message["payload"]) for message in messages]
+        return {**payload, "ledger_revision": int(row["revision"])}
 
     @retry_sqlite
     def read(self, session_id: str, *, message_id: str = "", query: str = "", version_digest: str = "", offset: int = 0, limit: int = 6000) -> dict[str, Any]:
@@ -438,7 +443,7 @@ class HistoryStore:
 
     @retry_sqlite
     def start_attempt(self, session_id: str, attempt_id: str, manifest: dict, *,
-                      prefix: dict | None = None) -> dict:
+                      prefix: dict | None = None, checkpoint: dict | None = None) -> dict:
         from app.services.context.inference_telemetry import compare_prefix
 
         telemetry: dict = {}
@@ -455,6 +460,9 @@ class HistoryStore:
                 """, (session_id, json.dumps(prefix, separators=(",", ":"))))
             conn.execute("INSERT INTO context_attempts(session_id,attempt_id,manifest,telemetry) VALUES(?,?,?,?)",
                          (session_id, attempt_id, json.dumps(manifest, ensure_ascii=False), json.dumps(telemetry)))
+            if checkpoint is not None:
+                from app.cluster.recovery import save_checkpoint
+                save_checkpoint(conn, session_id, manifest["run_id"], attempt_id, checkpoint)
         return telemetry
 
     @retry_sqlite
@@ -524,12 +532,14 @@ class HistoryStore:
             conn.execute("UPDATE context_attempts SET response=?,status=? WHERE session_id=? AND attempt_id=?",
                          (encoded, status, session_id, attempt_id))
             conn.execute("""INSERT INTO audit_attempt_versions VALUES(?,?,1)
-                ON CONFLICT(session_id,attempt_id) DO UPDATE SET revision=revision+1""", (session_id, attempt_id))
+                ON CONFLICT(session_id,attempt_id) DO UPDATE SET revision=audit_attempt_versions.revision+1""", (session_id, attempt_id))
 
     @retry_sqlite
     def claim_tool(self, session_id: str, run_id: str, call_id: str, digest: str) -> tuple[str, dict | None]:
         with store_service._connect(independent=True) as conn:
-            if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='context_tool_executions'").fetchone():
+            if settings.clustered:
+                conn.lock(f"tool:{session_id}:{run_id}:{call_id}")
+            elif not conn.execute("SELECT 1 FROM sqlite_master WHERE name='context_tool_executions'").fetchone():
                 self._ensure(conn)
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT digest,status,payload FROM context_tool_executions WHERE session_id=? AND run_id=? AND call_id=?", (session_id, run_id, call_id)).fetchone()

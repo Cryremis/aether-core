@@ -112,6 +112,11 @@ class StoreService:
 
     @contextmanager
     def _connect(self, *, independent: bool = False) -> Iterator[sqlite3.Connection]:
+        if settings.clustered:
+            from app.cluster.database import transaction
+            with transaction() as conn:
+                yield conn
+            return
         with (nullcontext() if independent else self._lock):
             holder = getattr(self._connections, "holder", None)
             key = (os.getpid(), str(self._db_path.resolve()))
@@ -162,6 +167,10 @@ class StoreService:
                     holder.depth -= 1
 
     def initialize(self) -> None:
+        if settings.clustered:
+            from app.cluster.database import schema
+            schema()
+            return
         # WAL 模式:读写不互斥。默认 journal 模式下 agent 持续写库会阻塞所有读请求
         # (含 admin 审计查询),是生产环境接口偶发卡死的根因。WAL 为 DB 级持久属性。
         with self._lock:
@@ -436,6 +445,9 @@ class StoreService:
 
                 CREATE INDEX IF NOT EXISTS idx_workspace_runtimes_status
                 ON workspace_runtimes(status, last_used_at DESC);
+
+                CREATE INDEX IF NOT EXISTS idx_runtime_idle ON workspace_runtimes(idle_expires_at);
+                CREATE INDEX IF NOT EXISTS idx_runtime_max_age ON workspace_runtimes(max_expires_at);
 
                 CREATE TABLE IF NOT EXISTS extension_entries (
                     entry_id TEXT PRIMARY KEY,
@@ -726,6 +738,7 @@ class StoreService:
             self._ensure_column(conn, "subagents", "destroyed_by", "TEXT")
             self._ensure_column(conn, "subagents", "destroy_reason", "TEXT")
             self._migrate_subagent_conversation_ownership(conn)
+            conn.execute("CREATE INDEX IF NOT EXISTS ix_waiting_runs ON agent_runs(created_at) WHERE status='waiting_input'")
             self._ensure_column(conn, "agent_runs", "replay_expires_at", "TEXT")
             self._ensure_column(conn, "agent_runs", "pruned_through_seq", "INTEGER NOT NULL DEFAULT 0")
             conn.execute("""
@@ -2387,24 +2400,16 @@ class StoreService:
 
     @retry_sqlite
     def touch_conversation(self, session_id: str, *, title: str | None = None, message_count: int | None = None) -> None:
-        current = self.get_conversation_by_session(session_id)
-        if current is None:
-            return
         now = utcnow_iso()
         with self._connect() as conn:
             conn.execute(
                 """
                 UPDATE conversations
-                SET title = ?, updated_at = ?, last_message_at = ?, message_count = ?
+                SET title = coalesce(?, title), updated_at = ?, last_message_at = ?,
+                    message_count = coalesce(?, message_count)
                 WHERE session_id = ?
                 """,
-                (
-                    title or current["title"],
-                    now,
-                    now,
-                    message_count if message_count is not None else current["message_count"],
-                    session_id,
-                ),
+                (title or None, now, now, message_count, session_id),
             )
 
     @retry_sqlite
@@ -2588,6 +2593,8 @@ class StoreService:
 
     @retry_sqlite
     def recover_interrupted_agent_runs(self) -> int:
+        if settings.clustered:
+            raise RuntimeError("Only expired leases can be recovered in cluster mode")
         # waiting_input 已完成执行并持久化提问，重启后可继续回答，不属于中断任务。
         active_statuses = ("queued", "running")
         placeholders = ",".join("?" for _ in active_statuses)
@@ -2715,7 +2722,7 @@ class StoreService:
                 SELECT event_cursor FROM agent_runs
                 WHERE run_id = ? AND status IN ('queued', 'running', 'waiting_input')
                   AND (? = 0 OR status = 'waiting_input')
-                """,
+                """ + (" FOR UPDATE" if settings.clustered else ""),
                 (run_id, int(waiting_only)),
             ).fetchone()
             if waiting_only and row is None:
@@ -2768,16 +2775,11 @@ class StoreService:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                WITH waiting_since AS (
-                    SELECT run_id, MAX(created_at) AS waiting_since
-                    FROM run_events
-                    GROUP BY run_id
-                )
-                SELECT ar.*, COALESCE(ws.waiting_since, ar.created_at) AS waiting_since
+                SELECT ar.*, COALESCE(e.created_at, ar.created_at) AS waiting_since
                 FROM agent_runs ar
-                LEFT JOIN waiting_since ws ON ws.run_id = ar.run_id
+                LEFT JOIN run_events e ON e.run_id = ar.run_id AND e.seq = ar.event_cursor
                 WHERE ar.status = 'waiting_input'
-                  AND COALESCE(ws.waiting_since, ar.created_at) <= ?
+                  AND COALESCE(e.created_at, ar.created_at) <= ?
                 ORDER BY ar.created_at
                 LIMIT 500
                 """,
@@ -2798,7 +2800,7 @@ class StoreService:
                 WHERE run_id = ? AND status = 'waiting_input'
                   AND COALESCE((SELECT MAX(created_at) FROM run_events WHERE run_id = agent_runs.run_id),
                                agent_runs.created_at) <= ?
-                """,
+                """ + (" FOR UPDATE" if settings.clustered else ""),
                 (run_id, cutoff),
             ).fetchone()
             if row is None:
@@ -2872,11 +2874,19 @@ class StoreService:
         now = utcnow_iso()
         with self._connect(independent=True) as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if settings.clustered:
+                from app.cluster.database import current_lease
+                lease = current_lease.get()
+                if not lease or lease.run_id != run_id:
+                    # 准入调用方取消时，快照与 ready 可能已经一起提交。不能再结束已交给 Worker 的 Run。
+                    if not conn.execute("""SELECT run_id FROM run_dispatch
+                            WHERE run_id=? AND state='admitting' FOR UPDATE""", (run_id,)).fetchone():
+                        return None
             row = conn.execute(
                 f"""
                 SELECT event_cursor FROM agent_runs
                 WHERE run_id = ? AND status IN ({placeholders})
-                """,
+                """ + (" FOR UPDATE" if settings.clustered else ""),
                 (run_id, *active_statuses),
             ).fetchone()
             if row is None:
@@ -2938,67 +2948,94 @@ class StoreService:
         error: Any | None = None,
         finalize_replay: bool = False,
     ) -> int | None:
+        return self._append_batch([dict(
+            run_id=run_id, event_type=event_type, payload=payload, visibility=visibility,
+            status=status, result=result, error=error, finalize_replay=finalize_replay,
+        )])[0]
+
+    @retry_sqlite(reconcile_commit=True)
+    def append_agent_run_events(self, events: list[dict]) -> list[int | None]:
+        return self._append_batch(events)
+
+    def _append_batch(self, events: list[dict]) -> list[int | None]:
         operation = current_operation()
-        pending = operation.memo if operation is not None else {}
+        memo = operation.memo if operation is not None else {}
+        entries = memo.setdefault("events", [{} for _ in events])
         if operation is not None and not operation.uncertain_commit:
-            # 已确认回滚时无需保留旧 seq，其他写线程可能已占用该位置。
-            pending.pop("seq", None)
+            for entry in entries:
+                entry.pop("seq", None)
+        with self._connect(independent=True) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            return [self._append_in_transaction(conn, entry, **event)
+                    for entry, event in zip(entries, events, strict=True)]
+
+    def _append_in_transaction(
+        self, conn, pending: dict,
+        *,
+        run_id: str,
+        event_type: str,
+        payload: dict[str, Any],
+        visibility: str = "visible",
+        status: str | None = None,
+        result: Any | None = None,
+        error: Any | None = None,
+        finalize_replay: bool = False,
+    ) -> int | None:
         now = pending.setdefault("created_at", utcnow_iso())
         payload_json = json.dumps(payload, ensure_ascii=False)
         result_json = json.dumps(result, ensure_ascii=False) if result is not None else None
         error_json = json.dumps(error, ensure_ascii=False) if error is not None else None
-        with self._connect(independent=True) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT session_id, event_cursor, replay_expires_at, pruned_through_seq FROM agent_runs WHERE run_id = ?",
-                (run_id,),
-            ).fetchone()
-            if row is None:
-                raise ValueError("run does not exist")
-            retrying = "seq" in pending
-            seq = pending.setdefault("seq", int(row["event_cursor"]) + 1)
-            # COMMIT 报错但实际已提交时，确认原事件，不分配新 seq、更不再次发布。
-            existing = conn.execute("SELECT type,payload_json,visibility,created_at FROM run_events WHERE run_id=? AND seq=?",
-                                    (run_id, seq)).fetchone() if retrying else None
-            if existing is not None:
-                if tuple(existing) != (event_type, payload_json, visibility, now):
-                    raise RuntimeError("Run event retry conflicts with a committed event")
-                return seq
-            # 结果已确认落盘的 run 不再接受迟到帧。子代理结果先走各自的持久化路径。
-            if row["replay_expires_at"] is not None or row["pruned_through_seq"]:
-                return None
-            if int(row["event_cursor"]) != seq - 1:
-                raise RuntimeError("Run event cursor changed during retry")
-            conn.execute(
-                """
-                INSERT INTO run_events(run_id, seq, type, payload_json, visibility, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    run_id,
-                    seq,
-                    event_type,
-                    payload_json,
-                    visibility,
-                    now,
-                ),
-            )
-            updates: dict[str, Any] = {"event_cursor": seq}
-            if status is not None:
-                updates["status"] = status
-            if result is not None:
-                updates["result_json"] = result_json
-            if error is not None:
-                updates["error_json"] = error_json
-            if status in self.TERMINAL_AGENT_RUN_STATUSES:
-                updates["finished_at"] = now
-                if finalize_replay:
-                    updates["replay_expires_at"] = _checkpoint_run_replay(conn, row["session_id"], run_id, now)
-            set_sql = ", ".join(f"{key} = ?" for key in updates)
-            conn.execute(
-                f"UPDATE agent_runs SET {set_sql} WHERE run_id = ?",
-                (*updates.values(), run_id),
-            )
+        row = conn.execute(
+            "SELECT session_id, event_cursor, replay_expires_at, pruned_through_seq FROM agent_runs WHERE run_id = ?"
+            + (" FOR UPDATE" if settings.clustered else ""),
+            (run_id,),
+        ).fetchone()
+        if row is None:
+            raise ValueError("run does not exist")
+        retrying = "seq" in pending
+        seq = pending.setdefault("seq", int(row["event_cursor"]) + 1)
+        # COMMIT 报错但实际已提交时，确认原事件，不分配新 seq、更不再次发布。
+        existing = conn.execute("SELECT type,payload_json,visibility,created_at FROM run_events WHERE run_id=? AND seq=?",
+                                (run_id, seq)).fetchone() if retrying else None
+        if existing is not None:
+            if tuple(existing) != (event_type, payload_json, visibility, now):
+                raise RuntimeError("Run event retry conflicts with a committed event")
+            return seq
+        # 结果已确认落盘的 run 不再接受迟到帧。子代理结果先走各自的持久化路径。
+        if row["replay_expires_at"] is not None or row["pruned_through_seq"]:
+            return None
+        if int(row["event_cursor"]) != seq - 1:
+            raise RuntimeError("Run event cursor changed during retry")
+        conn.execute(
+            """
+            INSERT INTO run_events(run_id, seq, type, payload_json, visibility, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                run_id,
+                seq,
+                event_type,
+                payload_json,
+                visibility,
+                now,
+            ),
+        )
+        updates: dict[str, Any] = {"event_cursor": seq}
+        if status is not None:
+            updates["status"] = status
+        if result is not None:
+            updates["result_json"] = result_json
+        if error is not None:
+            updates["error_json"] = error_json
+        if status in self.TERMINAL_AGENT_RUN_STATUSES:
+            updates["finished_at"] = now
+            if finalize_replay:
+                updates["replay_expires_at"] = _checkpoint_run_replay(conn, row["session_id"], run_id, now)
+        set_sql = ", ".join(f"{key} = ?" for key in updates)
+        conn.execute(
+            f"UPDATE agent_runs SET {set_sql} WHERE run_id = ?",
+            (*updates.values(), run_id),
+        )
         return seq
 
     @retry_sqlite
@@ -3016,6 +3053,22 @@ class StoreService:
             if run is not None and (expires_at := _checkpoint_run_replay(conn, run["session_id"], run_id, utcnow_iso())):
                 conn.execute("UPDATE agent_runs SET replay_expires_at = ? WHERE run_id = ?", (expires_at, run_id))
 
+    @staticmethod
+    def _exclude_unresolved_runs() -> str:
+        if not settings.clustered:
+            return ""
+        return """ AND NOT EXISTS (SELECT FROM run_recovery r
+                      WHERE r.run_id=agent_runs.run_id AND r.resolved_at IS NULL) """
+
+    @retry_sqlite
+    def oldest_expired_replay(self) -> str | None:
+        with self._connect(independent=True) as conn:
+            return conn.execute("""
+                SELECT MIN(replay_expires_at) FROM agent_runs
+                WHERE replay_expires_at IS NOT NULL AND pruned_through_seq < event_cursor
+                  AND replay_expires_at <= ?
+            """ + self._exclude_unresolved_runs(), (utcnow_iso(),)).fetchone()[0]
+
     @retry_sqlite
     def prune_expired_agent_run_events(self, *, limit: int = 2000) -> int:
         if not settings.agent_run_event_retention_seconds:
@@ -3028,8 +3081,9 @@ class StoreService:
                 SELECT run_id, event_cursor, pruned_through_seq FROM agent_runs
                 WHERE replay_expires_at <= ? AND pruned_through_seq < event_cursor
                   AND status IN ('completed', 'failed', 'cancelled', 'timed_out')
+            """ + self._exclude_unresolved_runs() + """
                 ORDER BY replay_expires_at, run_id LIMIT 1
-            """, (now,)).fetchone()
+            """ + (" FOR UPDATE SKIP LOCKED" if settings.clustered else ""), (now,)).fetchone()
             if run is None:
                 return 0
             tail = conn.execute("""
@@ -3059,7 +3113,8 @@ class StoreService:
             if require_replay:
                 conn.execute("BEGIN")
                 run = conn.execute(
-                    "SELECT pruned_through_seq FROM agent_runs WHERE run_id = ?", (run_id,),
+                    "SELECT pruned_through_seq FROM agent_runs WHERE run_id = ?"
+                    + (" FOR SHARE" if settings.clustered else ""), (run_id,),
                 ).fetchone()
                 if run is not None and after_seq < run["pruned_through_seq"]:
                     raise RunReplayExpired(run_id, run["pruned_through_seq"])
@@ -3140,7 +3195,7 @@ class StoreService:
                 """
                 UPDATE subagents
                 SET status = ?, result_text = COALESCE(?, result_text), error_text = COALESCE(?, error_text),
-                    updated_at = ?, finished_at = CASE WHEN ? THEN ? ELSE finished_at END
+                    updated_at = ?, finished_at = CASE WHEN ? = 1 THEN ? ELSE finished_at END
                 WHERE subagent_id = ?
                 """,
                 (
@@ -3156,15 +3211,16 @@ class StoreService:
         return self.get_subagent(subagent_id)
 
     @retry_sqlite
-    def set_subagent_latest_run(self, subagent_id: str, latest_run_id: str) -> None:
+    def set_subagent_latest_run(self, subagent_id: str, latest_run_id: str, *, parent_run_id: str | None = None) -> None:
         with self._connect() as conn:
             conn.execute(
                 """
                 UPDATE subagents
-                SET latest_run_id = ?, status = 'running', cancel_requested_at = NULL, updated_at = ?
+                SET latest_run_id = ?, parent_run_id = COALESCE(?,parent_run_id), status = 'running',
+                    cancel_requested_at = NULL, finished_at = NULL, result_text = NULL, error_text = NULL, updated_at = ?
                 WHERE subagent_id = ?
                 """,
-                (latest_run_id, utcnow_iso(), subagent_id),
+                (latest_run_id, parent_run_id, utcnow_iso(), subagent_id),
             )
 
     @retry_sqlite
@@ -3398,7 +3454,7 @@ class StoreService:
                       AND next_run_at <= ?
                     ORDER BY next_run_at ASC
                     LIMIT ?
-                    """,
+                    """ + (" FOR UPDATE SKIP LOCKED" if settings.clustered else ""),
                     (now_iso, limit),
                 ).fetchall()
                 for row in rows:
@@ -3534,7 +3590,7 @@ class StoreService:
                       AND t.status != 'archived'
                     ORDER BY r.scheduled_for ASC
                     LIMIT 1
-                    """
+                    """ + (" FOR UPDATE OF r SKIP LOCKED" if settings.clustered else "")
                 ).fetchone()
                 if row is None:
                     conn.commit()
@@ -3800,6 +3856,23 @@ class StoreService:
                 (workspace_id,),
             ).fetchone()
         return self._row_to_workspace_runtime(row)
+
+    @retry_sqlite
+    def expiring_workspace_runtimes(self, now: str, after: str = "") -> list[dict[str, Any]]:
+        join = ""
+        args = [now, now, after]
+        if settings.clustered:
+            join = "JOIN workspace_nodes n ON n.workspace_id=r.workspace_id AND n.node_id=?"
+            args.insert(0, settings.runtime_node_id)
+        with self._connect() as conn:
+            rows = conn.execute(f"""
+                SELECT r.* FROM workspace_runtimes r {join}
+                WHERE (r.idle_expires_at <= ? OR r.max_expires_at <= ?)
+                  AND r.status NOT IN ('executing','provisioning','syncing','terminating','collected','expired')
+                  AND r.workspace_id > ?
+                ORDER BY r.workspace_id LIMIT 512
+            """, args).fetchall()
+        return [dict(row) for row in rows]
 
     @retry_sqlite
     def list_workspace_runtimes(self) -> list[dict[str, Any]]:
@@ -4171,7 +4244,6 @@ class StoreService:
                 ON CONFLICT(workspace_id) DO UPDATE SET
                     owner_session_id = excluded.owner_session_id,
                     owner_conversation_id = excluded.owner_conversation_id,
-                    platform_id = excluded.platform_id,
                     platform_id = excluded.platform_id,
                     owner_user_id = excluded.owner_user_id,
                     external_user_id = excluded.external_user_id,

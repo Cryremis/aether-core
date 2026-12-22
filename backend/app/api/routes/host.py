@@ -424,41 +424,23 @@ async def stream_host_run_events(
     async def event_stream():
         last_seq = after_seq
         try:
-            replay_events = await durable_io(agent_run_service.list_events_after, run_id, after_seq)
-            queued_events: list[AgentEvent] = []
-            closed_while_replaying = False
-            while not queue.empty():
-                item = queue.get_nowait()
-                if item is None:
-                    closed_while_replaying = True
-                else:
-                    queued_events.append(item)
-
-            events_by_seq: dict[int, AgentEvent] = {}
-            for event in [*replay_events, *queued_events]:
-                seq = int(event.seq or 0)
-                if seq > last_seq:
-                    events_by_seq[seq] = event
-
-            current_run = store_service.get_agent_run(run_id) or run
-            closed_questions = (await durable_io(host_control_service.closed_question_ids, str(current_run["session_id"]))
-                                if any(event.type == "ask_requested" for event in events_by_seq.values()) else set())
-            for seq in sorted(events_by_seq):
-                event = events_by_seq[seq]
-                event_type, payload = host_control_service.project_replayed_interaction(
-                    event.type, event.payload, seq, current_run, closed_questions,
+            async for events, current_run in agent_run_service.replay_pages(run_id, after_seq):
+                closed_questions = (
+                    await durable_io(host_control_service.closed_question_ids, str(current_run["session_id"]))
+                    if any(event.type == "ask_requested" for event in events) else set()
                 )
-                if event_type != event.type:
-                    event = event.model_copy(update={"type": event_type, "payload": payload})
-                last_seq = seq
-                yield _sse(event)
-                if event.type == "completed":
-                    yield _stream_end(last_seq, "completed")
-                    return
+                for event in events:
+                    last_seq = int(event.seq)
+                    event_type, payload = host_control_service.project_replayed_interaction(
+                        event.type, event.payload, last_seq, current_run, closed_questions,
+                    )
+                    if event_type != event.type:
+                        event = event.model_copy(update={"type": event_type, "payload": payload})
+                    yield _sse(event)
+                    if event.type == "completed":
+                        yield _stream_end(last_seq, "completed")
+                        return
 
-            if closed_while_replaying:
-                yield _stream_end(last_seq, "closed")
-                return
             if not live:
                 yield _stream_end(last_seq, "run_not_live")
                 return
@@ -531,7 +513,7 @@ def switch_targets(session_id: str, cursor: int = Query(0, ge=0), target: str | 
         AND coalesce(json_extract(metadata_json,'$.chat_type'),'') NOT IN ('group','channel')
         AND coalesce(json_extract(metadata_json,'$.conversation_mode'),'') != 'group_member'"""
     for field in ("temporary", "subagent", "group_id", "is_group", "im_group_id", "groupId"):
-        sql += f" AND coalesce(json_extract(metadata_json,'$.{field}'),0) IN (0,'')"
+        sql += f" AND coalesce(CAST(json_extract(metadata_json,'$.{field}') AS TEXT),'') IN ('0','','false')"
     if target:
         sql += " AND c.session_id=?"
         params.append(target)

@@ -6,6 +6,9 @@
 
 AetherCore 是独立于业务平台的 Agent Runtime 平台。
 
+部署容量、单进程限制和集群演进路线见[千级与万级 Agent 容量评估](agent-runtime-scaling.md)。
+改造后的运行角色、配置、迁移、验收和回退见[运行平台落地计划](runtime-rollout.md)。
+
 业务平台只负责：
 
 - 用户入口

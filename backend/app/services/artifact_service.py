@@ -7,6 +7,7 @@ import base64
 from datetime import datetime, timezone
 from pathlib import Path
 
+from app.core.config import settings
 from app.schemas.files import FileRecord
 from app.sandbox.manager import sandbox_manager
 from app.services.session_service import session_service
@@ -81,6 +82,9 @@ class ArtifactService:
         stat = target_path.stat()
         modified_at = datetime.fromtimestamp(stat.st_mtime, timezone.utc)
         relative_path = str(target_path.relative_to(session.workspace.root)).replace("\\", "/")
+        if settings.clustered and settings.runtime_s3_bucket:
+            from app.cluster.objects import archive
+            archive(session.workspace_id, session.workspace.root, target_path)
         record = FileRecord(
             file_id=file_id,
             session_id=session.session_id,

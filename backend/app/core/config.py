@@ -1,6 +1,7 @@
 # backend/app/core/config.py
 from functools import cached_property
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -66,6 +67,30 @@ class Settings(BaseSettings):
     agent_waiting_input_timeout_seconds: int = Field(default=1800, ge=1)
     agent_waiting_input_sweep_interval_seconds: int = Field(default=60, ge=1)
     agent_run_event_retention_seconds: int = Field(default=86400, ge=0, le=315360000)
+    agent_event_batch_size: int = Field(default=32, ge=1, le=256)
+    agent_subscriber_queue_bytes: int = Field(default=4194304, ge=65536, le=67108864)
+    agent_event_prune_interval_seconds: float = Field(default=5, ge=0.1, le=3600)
+    session_cache_entries: int = Field(default=256, ge=0, le=100000)
+    session_cache_ttl_seconds: int = Field(default=900, ge=1)
+    session_cache_bytes: int = Field(default=128 * 1024 * 1024, ge=0)
+    runtime_role: Literal["standalone", "api", "worker", "scheduler"] = "standalone"
+    runtime_postgres_dsn: str = Field(default="", repr=False)
+    runtime_db_pool_size: int = Field(default=16, ge=4, le=256)
+    runtime_lease_seconds: int = Field(default=60, ge=10, le=3600)
+    runtime_claim_batch: int = Field(default=16, ge=1, le=64)
+    runtime_admission_slots: int = Field(default=8, ge=1, le=32)
+    runtime_admission_batch: int = Field(default=32, ge=1, le=64)
+    runtime_recovery_attempts: int = Field(default=2, ge=0, le=10)
+    runtime_queue_capacity: int = Field(default=2048, ge=1)
+    runtime_tenant_queue_capacity: int = Field(default=256, ge=1)
+    runtime_queue_deadline_seconds: int = Field(default=120, ge=1)
+    runtime_node_id: str = Field(default="", max_length=128)
+    runtime_sandbox_slots: int = Field(default=16, ge=1, le=1024)
+    runtime_s3_bucket: str = ""
+    runtime_s3_endpoint: str = ""
+    runtime_provider_slots: int = Field(default=32, ge=1)
+    runtime_provider_rpm: int = Field(default=0, ge=0)
+    runtime_provider_tpm: int = Field(default=0, ge=0)
     max_concurrent_agent_runs: int = Field(default=128, ge=1, le=4096)
     max_concurrent_llm_requests_per_provider: int = Field(default=32, ge=1, le=1024)
     llm_queue_timeout_seconds: float = Field(default=10, gt=0, le=300)
@@ -182,6 +207,10 @@ class Settings(BaseSettings):
     @cached_property
     def backend_root(self) -> Path:
         return Path(__file__).resolve().parents[2]
+
+    @property
+    def clustered(self) -> bool:
+        return self.runtime_role != "standalone"
 
     @cached_property
     def project_root(self) -> Path:
