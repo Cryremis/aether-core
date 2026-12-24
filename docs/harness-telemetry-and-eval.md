@@ -1,5 +1,7 @@
 # Agent Harness 并发、推理诊断与评测
 
+跨 Agent 的实验设计、公开基准选型和统计方法见 [Agent 评测与横向对比方案](agent-benchmark-design.md)。下文介绍当前已有的诊断、回归和压测工具。
+
 调度器以 SQLite 队列为准。`GET /api/v1/agent/schedules/health` 返回待执行数 `queued` 和最早入队任务的等待秒数 `oldest_queued_age_s`。默认租约 120 秒，每 30 秒续期。调度器在运行期间回收过期租约并取消关联的 Agent run。终态写入同时检查执行 ID、租约所有者、状态和有效期。
 
 运行限制按服务进程配置。当前 SQLite 部署使用单个 API 运行进程承载同一份状态目录，进程内可运行多个调度 worker。达到 Agent 并发上限时，新消息返回 `429` 和 `Retry-After`。同会话已有活跃运行时仍返回 `409`。供应商并发按模型服务的目标地址共享，等待超过上限后进入现有模型重试策略。
