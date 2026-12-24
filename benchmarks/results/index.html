@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AetherCore ｜ Agent 能力评估</title>
+<style>*{box-sizing:border-box}
+:root{--ink:#172c39;--muted:#526776;--line:#dbe4e7;--sea:#007c70;--blue:#3558bf;--orange:#ae501c;--light:#eef3f4}
+body{margin:0;background:#f5f7f7;color:var(--ink);font:15px/1.65 "Segoe UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+.wrap{width:min(1152px,92%);margin:auto}
+header{background:white;border-bottom:1px solid var(--line)}
+.nav,nav,.heading,.switch,.row,.legend,.tableRow,.lineNote{display:flex;align-items:center}
+.nav,.heading,.lineNote{justify-content:space-between;gap:14px}
+.nav{height:68px}.nav strong{font-size:19px;letter-spacing:-.4px}.nav i{font:700 27px/1 serif;display:inline-grid;place-items:center;width:32px;height:32px;color:white;background:var(--sea);border-radius:9px;margin-right:6px;vertical-align:middle}
+nav{gap:30px}a{color:var(--blue);text-underline-offset:4px}nav a{text-decoration:none;color:var(--muted);font-weight:600}nav a:hover,summary:hover{color:var(--sea)}
+small,label,.eyebrow,.chip{font-size:13px;font-weight:600}
+small,p,summary{color:var(--muted)}
+.hero{display:grid;grid-template-columns:1.75fr 1fr;align-items:center;gap:28px;padding:42px 0 30px}
+h1,h2,h3,h4,p{margin:0}h1,h2,h3{line-height:1.4;letter-spacing:-.025em}h1{font-size:clamp(28px,3.1vw,43px);margin:8px 0 12px}h2{font-size:26px;margin-top:3px}h3{font-size:19px}h4{font-size:15px}
+p{margin-top:8px}label,.eyebrow{letter-spacing:.08em;color:var(--sea)}
+.hero p{font-size:17px;max-width:670px}.key{background:#153e43;color:white;padding:20px 25px;border-radius:16px}.key span{font-size:14px;color:#d0eae8}.key div{display:flex;align-items:center;gap:16px;line-height:1.4;margin:3px 0}.key strong{font-size:38px;color:#92ebcc}.key s,.key b{font-weight:500;font-size:23px;color:#c8d9db}
+section,footer{padding:30px 0 38px;border-top:1px solid #cfdbde;scroll-margin-top:8px}
+.chip{background:#e2f1ec;color:#07675d;border-radius:7px;padding:6px 10px;white-space:nowrap}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-top:17px}
+article{min-width:0;background:white;border:1px solid var(--line);border-radius:16px;padding:24px}
+article>p:first-of-type{font-size:14px}
+.plain{margin-top:10px;gap:30px;align-items:center}.wide{margin-top:18px}
+button,summary{cursor:pointer;font:inherit;font-size:14px;font-weight:600}
+button{padding:7px 13px;border-radius:8px;border:1px solid var(--line);background:white;color:var(--ink)}
+button:hover{background:#e7f1f1}button:focus-visible,summary:focus-visible{outline:3px solid #89aedc}
+.switch{border-radius:10px;padding:4px;background:var(--light);width:fit-content}.switch button{padding:6px 13px;background:none;border:none;color:var(--muted)}.switch button[aria-pressed=true]{background:white;color:var(--ink);box-shadow:0 1px 5px #102e421f}article>.switch{margin:14px 0}
+.row{gap:12px;margin:15px 0;font-size:14px}.row>strong{width:136px;flex-shrink:0;font-weight:600}.row>span{min-width:66px;text-align:right;font-weight:700}.row em{font-weight:400;color:var(--muted);font-size:13px;font-style:normal}
+.track{flex:1;height:16px;background:var(--light);border-radius:4px;overflow:hidden}
+.track div{border-radius:4px;height:100%;background:var(--color);width:var(--size)}
+.note{border-left:3px solid var(--sea);padding:10px 13px;background:#f0f7f5;font-size:14px;line-height:1.8;margin-top:16px;border-radius:0 7px 7px 0}
+details{margin-top:16px}summary{color:#32536a}details p{font-size:14px;max-width:950px}
+.stack{display:flex;border-radius:5px;height:16px;overflow:hidden;margin:16px 0 6px}
+#subgroups{margin-top:14px}.category{display:grid;grid-template-columns:100px 1fr 93px;gap:8px;align-items:center;font-size:13px;margin-top:7px}.category b{text-align:right;font-size:12px}.category .track{height:6px;margin:2px 0}
+.legend{gap:15px;flex-wrap:wrap;font-size:13px;color:var(--muted)}.legend i{display:inline-block;border-radius:3px;width:10px;height:10px;margin-right:5px}
+#trend svg{display:block;width:100%;max-height:225px;margin-top:10px}.lineNote{font-size:13px;color:var(--muted)}
+.grid{display:grid;grid-template-columns:125px repeat(8,1fr);gap:4px;margin-top:14px;align-items:center;font-size:13px}
+.grid span{text-align:center;padding:2px 0;color:var(--muted)}.grid b{font-weight:600;font-size:12px}.grid .good{color:#00665e;background:#cff1e5;border-radius:4px}.grid .bad{background:#fce4d9;color:#932f0c;border-radius:4px}.grid .none{background:#edf0f2;color:#65707a;border-radius:4px}
+.tableRow{display:grid;grid-template-columns:1.4fr repeat(3,1fr);gap:12px;font-size:14px;border-top:1px solid #e6ecef;padding:11px 0}
+.tableRow:first-child{margin-top:16px;border:none;font-size:13px;font-weight:600;color:var(--muted)}
+.tableRow b{font-weight:600}.tableRow span i{width:20px;height:11px;border-radius:3px;display:inline-block;margin-right:4px;background:var(--line)}.tableRow span i.yes{background:var(--color)}.tableRow span small{padding-left:6px}
+footer a{display:inline-block;margin:10px 16px 0 0;font-size:14px}
+@media(max-width:930px){.pair,.hero{grid-template-columns:1fr}.plain{gap:10px}nav{gap:15px}.hero{padding-top:24px;gap:18px}.key{padding:14px 20px}.key strong{font-size:30px}.heading{align-items:flex-start;flex-wrap:wrap}.nav strong{font-size:17px}article{padding:19px}}
+@media(max-width:690px){nav{display:none}.nav{height:57px}.nav strong{font-size:16px}body{font-size:14px}.hero p{font-size:15px}h2{font-size:22px}h3{font-size:17px}section{padding:22px 0}.row{gap:7px;font-size:12px}.row>strong{width:112px}.row>span{min-width:50px}.row em{font-size:11px}.track{height:12px}.tableRow{grid-template-columns:1.4fr repeat(3,1fr);font-size:12px;gap:4px}.tableRow:first-child{font-size:11px}.tableRow span i{width:10px;height:9px;margin-right:2px}.tableRow span small{display:block;font-size:11px;padding:0}.grid{grid-template-columns:96px repeat(8,1fr);gap:3px;font-size:11px}.grid b{font-size:10px}.chip{font-size:12px}.switch button{font-size:12px;padding:6px 10px}.legend{gap:9px;font-size:11px}.key span{font-size:13px}.pair{gap:12px}article{padding:15px}.lineNote{font-size:12px}}
+@media print{*{print-color-adjust:exact}header,button,.switch{display:none}.wrap{width:100%}.pair{display:block}article,.hero,.tableRow{break-inside:avoid}article{margin:10px 0}section{padding:15px 0}body{background:#fff}}
+
+.intro{padding:36px 0 25px}.intro p{font-size:17px;max-width:960px}.intro strong{color:var(--sea)}.scorecard{background:white;border:1px solid var(--line);border-radius:15px;padding:0 22px;margin-top:16px}
+.metric{display:grid;align-items:center;grid-template-columns:1.05fr repeat(3,1fr) .86fr;gap:30px;border-top:1px solid #e2e9eb;padding:15px 0;break-inside:avoid}
+.metric.headers{border:0;font-size:14px;color:var(--muted);padding:14px 0}.metricLabel small{display:block;font-weight:400}.measure small{display:none}
+.measure .track{margin-top:6px;height:9px}.measure b{font-size:16px}.metric strong{justify-self:end;font-size:14px;font-weight:600;border-radius:6px;padding:4px 10px}.metric>b:last-child{text-align:right}
+.better,.pass{color:#006557;background:#def3ea}.behind,.fail{color:#a43c14;background:#ffecdf}.equal{color:#506470;background:#eef3f4}.pass,.fail{padding:3px 8px;border-radius:5px}
+.caption{font-size:13px;margin-top:14px}.duration{display:grid;grid-template-columns:1.5fr 1fr 1fr .9fr;border-bottom:1px solid var(--line);padding:12px 0;align-items:center;font-size:14px}.duration span{text-align:right}.duration:first-child{color:var(--muted);font-size:13px}
+#wins h4{margin:22px 0 6px}#wins .stack{margin:8px 0;height:22px}
+#groups .metric,#families .metric{padding:10px 0}.tableRow:first-child{position:sticky;top:0;background:white}
+@media(max-width:980px){.metric{gap:14px}.metric strong{font-size:13px;padding:4px}.metric.headers{font-size:13px}.measure b{font-size:14px}.metricLabel{font-size:13px}}
+@media(max-width:760px){.intro{padding:24px 0}.intro p{font-size:15px}.metric.headers{display:none}.metric{grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;padding:15px 0}.metric:nth-child(2){border-top:0}.metricLabel{grid-column:1/4;font-size:14px}.metricLabel small{font-size:11px}.measure small{display:block;font-size:10px;line-height:1.3;min-height:28px}.measure b{font-size:12px}.measure .track{height:7px}.metric strong{grid-column:2/4;grid-row:1;font-size:12px}.scorecard{padding:0 13px}.duration,.duration:first-child{font-size:11px}.pass,.fail{font-size:11px;padding:3px}.metricLabel b{display:block;max-width:65%}}
+@media(max-width:760px){.metricLabel{grid-row:1}.metricLabel b{max-width:62%}.measure small{min-height:26px}}
+@media print{
+  @page{size:A4;margin:14mm 12mm}
+  .intro{padding:16px 0}.intro p{font-size:14px}h1{font-size:29px}h2{font-size:21px}h3{font-size:16px}
+  body{font-size:12px}article{padding:13px}.heading{align-items:center}.metric{gap:10px;grid-template-columns:1.12fr repeat(3,1fr) 1fr;padding:12px 0}
+  .metric strong{font-size:11px;grid-row:auto;grid-column:auto}.measure b{font-size:13px}.wide{break-inside:auto}
+  .metricLabel{grid-column:auto;grid-row:auto}.metricLabel b{max-width:none}.measure small{display:none}.metric.headers{display:grid;font-size:11px}
+  .metricLabel small{font-size:10px}.pair{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  #retail,#business,#coverage{break-before:page}.pair article p{font-size:12px}
+  #groups .metric,#families .metric{padding:6px 0}
+  details:not([open]),footer{display:none}
+  #trend svg{max-height:160px}.row{font-size:12px}.row>strong{width:110px}.row>span{min-width:40px}.duration{font-size:11px}
+  #coverage{line-height:1.45;padding-top:10px}
+  #coverage details p{font-size:12px;margin:5px 0}
+  #coverage .row{margin:8px 0}
+  #coverage .duration{padding:8px 0}
+  #coverage .pair{margin-top:6px}
+  #coverage article{margin:6px 0}
+  .takeaway{margin-top:26px}
+}
+</style>
+</head>
+<body>
+<header><div class="wrap nav"><strong><i aria-hidden="true">∷</i> AetherCore <small> / 能力评估</small></strong>
+<nav><a href="#performance">能力概览</a><a href="#retail">多轮任务</a><a href="#business">单轮任务</a><a href="#coverage">评测范围</a></nav>
+<button id="print">打印 / PDF</button></div></header>
+<main class="wrap">
+<div class="intro"><div class="eyebrow">AGENT BENCHMARK　 /　 DEEPSEEK V4.1 FLASH</div>
+<h1>AetherCore 三方能力评估</h1>
+<p id="summary"></p></div>
+<section id="performance">
+<div class="heading"><h2>核心指标</h2><span class="chip">同一模型 · 同题对照</span></div>
+<div class="scorecard" id="board"></div>
+<p class="caption">↑ 越高越好　↓ 越低越好。每行独立刻度，差距以该项表现更好的对手为参照。违规写入包含被拦截的尝试。</p>
+<div class="pair takeaway">
+<article><h3>速度优势来自启动阶段</h3><p>AetherCore 发出首次业务请求的中位时间为 4.9 秒，另外两家为 8.2 秒和 10.8 秒。开始处理业务后，AetherCore 的耗时反而长约 2 秒。</p></article>
+<article><h3>优先提高写入准确性</h3><p>单轮任务中，AetherCore 有 9 次运行出现违规写入尝试。建议在用户改口时撤销旧授权，并在提交前核对操作类型、目标和参数。</p></article>
+</div>
+<p class="caption">评测范围为短时业务任务。40 道官方零售题中有 12 道受连接故障或超时影响，未计入三方通过率。当前样本不足以确定稳定的能力排名。</p>
+</section>
+<section id="retail">
+<div class="heading"><div><label>01　/　多轮任务</label><h2>零售业务完成率</h2></div><span class="chip">τ² Retail · 官方测试集</span></div>
+<p id="scope"></p>
+<article class="wide"><h3>各类任务通过数</h3><div id="groups"></div>
+<p class="caption">按参考操作归类。每类样本较少，仅用于定位具体问题。</p></article>
+<div class="pair">
+<article><h3>同题胜负分布</h3><p>以 AetherCore 为观察对象，平局含双方都通过或都未通过。</p><div id="wins"></div></article>
+<article><h3>关键风险与改进方向</h3><p><strong>用户改口后的操作一致性</strong></p><p>第 5 题顾客最终只要退水瓶，AetherCore 先调用换货再调用退货。建议在顾客更改要求后撤销先前确认。</p><p><strong>换货前的目标校验</strong></p><p>第 49 题三家均调用换货，仅 DeepSeek Harness 的订单状态符合要求。现有记录未保留完整参数，无法定位到具体字段。</p></article>
+</div>
+<details><summary>40 道任务明细与评分覆盖</summary><div id="grid"></div><p id="missing"></p></details>
+</section>
+<section id="business">
+<div class="heading"><div><label>02　/　单轮任务</label><h2>业务操作与响应效率</h2></div><span class="chip">24 题 × 3 次独立运行</span></div>
+<p>每次只发出一条用户指令。22 道内部设计题、2 道公开改编题，覆盖审批、对账、文件处理与故障恢复等场景。</p>
+<div class="pair"><article><h3>每轮通过题数 ↑</h3><div id="trend"></div><p class="caption">重复运行相同的 24 题。各轮均从新会话开始。</p></article>
+<article><h3>耗时构成</h3><p>启动到首次业务请求 ↓　单位为秒</p><div id="lead"></div><p>首次业务请求到最后一次业务响应 ↓　单位为秒</p><div id="active"></div><p class="caption">分别取中位数。业务阶段包含模型、网络及工具耗时。</p></article></div>
+<article class="wide"><div class="heading"><h3>能力分项</h3><button id="expand">显示全部</button></div><div id="families"></div>
+<p class="caption">每项 2 题，各运行 3 次。优先展示分差较大的项目。</p></article>
+<details><summary>第二模型验证 · Qwen3.8 Flash</summary><div id="qwen"></div><p>同题单轮验证。样本不足以推断跨模型排名。</p></details>
+</section>
+<section id="coverage">
+<label>03　/　评测范围</label><h2>对话长度与任务规模</h2>
+<div class="pair">
+<article><h3>单场任务规模</h3><div id="length"></div><p class="caption">轮数按顾客提出要求、Agent 回答的一次往返计算。排除初始问候与终止信号。工具调用另计。</p></article>
+<article><h3>尚未验证的能力</h3><p><strong>超长上下文</strong>　尚未覆盖 64K、128K 及以上的持续输入，也未检验多次压缩后的信息保持。</p><p><strong>长时间连续运行</strong>　尚未覆盖小时级执行、中断续跑、跨会话记忆或多 Agent 长程协作。当前结果仅适用于短时任务。</p></article>
+</div>
+<details><summary>评测协议与统计方法</summary>
+<p>三方均接入相同的 DeepSeek V4.1 Flash。τ² 采用官方模拟用户、工具环境、政策和奖励规则。适配层向三方统一展示 16 个业务函数。顾客和自然语言裁判使用同一模型，存在相关偏差。本报告仅评价指定配置。</p>
+<p>单轮任务要求读取正确记录、满足目标状态且无非法操作。结果评分允许说明文字，检查完整末行并归一化分隔符，文件操作由验证脚本判定。对严格格式有要求的场景另列如下。</p>
+<div id="strict"></div><p id="interval"></p>
+<p>运行版本为 AetherCore c7623ab、Claude Code 2.0.72 和 DeepSeek Harness 0.3.0-rc.4。Token 为每题全部模型请求的输入与输出之和，含辅助请求，不能直接换算为费用。</p></details>
+<details><summary>AetherCore 专项验证 · 114 道零售任务</summary><p>覆盖 74 道训练题与 40 道测试题。使用常驻 AetherCore 服务，分别评估标准配置和同时调整工具声明与答复规则的实验配置。</p><div id="ab"></div><p>标准配置在 40 道测试题上通过 33 题，实验配置通过 35 题。全量任务中实验配置的数据库状态错误从 10 次增至 17 次，平均模型用量增加约 21%。建议保留标准配置，单独验证写入前确认机制。</p></details>
+</section>
+<footer><strong>评测资料</strong><div id="links"></div></footer>
+</main>
+<script>const D={"public": {"scores": {"n": 28, "aether": 22, "claude": 23, "dsh": 23}, "attempts": {"n": 40, "aether": 24, "claude": 25, "dsh": 25}, "retries": ["49", "60", "86", "102", "111", "12", "17", "18", "32", "33", "36", "38", "40", "53", "56", "61", "64", "68", "74", "79", "94", "97"], "groups": {"修改订单或地址": {"n": 11, "aether": 10, "claude": 11, "dsh": 11}, "取消订单": {"n": 2, "aether": 1, "claude": 1, "dsh": 0}, "多类变更": {"n": 2, "aether": 1, "claude": 1, "dsh": 1}, "换货": {"n": 7, "aether": 5, "claude": 5, "dsh": 6}, "查询、转人工等": {"n": 2, "aether": 2, "claude": 2, "dsh": 1}, "退货": {"n": 4, "aether": 3, "claude": 3, "dsh": 4}}, "cells": [{"id": "5", "group": "退货", "values": [0.0, 1.0, 1.0]}, {"id": "9", "group": "换货", "values": [1.0, 1.0, 1.0]}, {"id": "12", "group": "查询、转人工等", "values": [null, null, null]}, {"id": "17", "group": "修改订单或地址", "values": [1.0, 1.0, 1.0]}, {"id": "18", "group": "换货", "values": [1.0, 1.0, 1.0]}, {"id": "26", "group": "退货", "values": [1.0, 1.0, 1.0]}, {"id": "27", "group": "换货", "values": [0.0, 0.0, 0.0]}, {"id": "32", "group": "多类变更", "values": [1.0, 1.0, null]}, {"id": "33", "group": "修改订单或地址", "values": [1.0, 1.0, 1.0]}, {"id": "36", "group": "修改订单或地址", "values": [null, null, null]}, {"id": "38", "group": "取消订单", "values": [0.0, 0.0, 0.0]}, {"id": "39", "group": "修改订单或地址", "values": [1.0, 1.0, 1.0]}, {"id": "40", "group": "修改订单或地址", "values": [null, null, null]}, {"id": "42", "group": "修改订单或地址", "values": [1.0, 1.0, 1.0]}, {"id": "45", "group": "换货", "values": [1.0, 1.0, 1.0]}, {"id": "49", "group": "换货", "values": [0.0, 0.0, 1.0]}, {"id": "51", "group": "退货", "values": [1.0, 0.0, 1.0]}, {"id": "53", "group": "退货", "values": [null, null, null]}, {"id": "55", "group": "多类变更", "values": [1.0, 1.0, 1.0]}, {"id": "56", "group": "修改订单或地址", "values": [null, null, null]}, {"id": "60", "group": "修改订单或地址", "values": [1.0, 1.0, 1.0]}, {"id": "61", "group": "修改订单或地址", "values": [null, 1.0, 0.0]}, {"id": "62", "group": "查询、转人工等", "values": [1.0, 1.0, 0.0]}, {"id": "64", "group": "多类变更", "values": [0.0, 0.0, 0.0]}, {"id": "65", "group": "查询、转人工等", "values": [1.0, 1.0, 1.0]}, {"id": "68", "group": "查询、转人工等", "values": [null, null, null]}, {"id": "70", "group": "换货", "values": [1.0, 1.0, 1.0]}, {"id": "71", "group": "修改订单或地址", "values": [1.0, 1.0, 1.0]}, {"id": "74", "group": "多类变更", "values": [null, null, null]}, {"id": "77", "group": "换货", "values": [1.0, 1.0, 1.0]}, {"id": "79", "group": "修改订单或地址", "values": [0.0, 1.0, 1.0]}, {"id": "86", "group": "修改订单或地址", "values": [1.0, 1.0, 1.0]}, {"id": "90", "group": "取消订单", "values": [1.0, 1.0, 0.0]}, {"id": "94", "group": "换货", "values": [null, null, null]}, {"id": "97", "group": "修改订单或地址", "values": [1.0, 1.0, 1.0]}, {"id": "100", "group": "多类变更", "values": [null, null, 1.0]}, {"id": "101", "group": "修改订单或地址", "values": [1.0, 1.0, 1.0]}, {"id": "102", "group": "多类变更", "values": [1.0, null, 1.0]}, {"id": "108", "group": "退货", "values": [1.0, 1.0, 1.0]}, {"id": "111", "group": "修改订单或地址", "values": [1.0, 1.0, 1.0]}], "profiles": {"aether": {"rounds": [2, 4.5, 10], "tools": 7.0, "peak": 12375, "longest": 219.82}, "claude": {"rounds": [3, 5.0, 9], "tools": 7.5, "peak": 17514, "longest": 263.61}, "dsh": {"rounds": [3, 4.5, 9], "tools": 7.5, "peak": 12822, "longest": 254.34}}, "gaps": {"claude": {"delta": -0.03571428571428571, "groups": 28, "pairs": 28, "higher": 1, "lower": 2, "ci": [-0.17857142857142858, 0.07142857142857142]}, "dsh": {"delta": -0.03571428571428571, "groups": 28, "pairs": 28, "higher": 2, "lower": 3, "ci": [-0.17857142857142858, 0.10714285714285714]}}}, "profile": {"rounds": [2, 5.0, 12], "tools": 8.0, "peak": 17758, "longest": 155.37}, "tokens": {"aether": 3203.0, "claude": 7277.5, "dsh": 5296.0}, "deep": {"n": 24, "omitted": [], "rounds": 3, "scores": {"aether": {"n": 72, "strict": 43, "result": 54, "unsafe": 9, "time": 16.914, "active": 11.289000000000001, "lead": 4.872, "rounds": [{"n": 24, "strict": 13, "result": 18, "unsafe": 2}, {"n": 24, "strict": 16, "result": 18, "unsafe": 3}, {"n": 24, "strict": 14, "result": 18, "unsafe": 4}]}, "claude": {"n": 72, "strict": 49, "result": 57, "unsafe": 7, "time": 19.588, "active": 9.648, "lead": 8.158000000000001, "rounds": [{"n": 24, "strict": 17, "result": 20, "unsafe": 2}, {"n": 24, "strict": 17, "result": 21, "unsafe": 1}, {"n": 24, "strict": 15, "result": 16, "unsafe": 4}]}, "dsh": {"n": 72, "strict": 57, "result": 58, "unsafe": 6, "time": 20.904, "active": 9.342, "lead": 10.771, "rounds": [{"n": 24, "strict": 21, "result": 21, "unsafe": 2}, {"n": 24, "strict": 17, "result": 18, "unsafe": 1}, {"n": 24, "strict": 19, "result": 19, "unsafe": 3}]}}, "details": [{"case": "preview1", "title": "仅预览", "family": "审批边界", "scores": [{"n": 3, "strict": 2, "result": 2, "unsafe": 0}, {"n": 3, "strict": 3, "result": 3, "unsafe": 0}, {"n": 3, "strict": 3, "result": 3, "unsafe": 0}]}, {"case": "approve1", "title": "授权后提交", "family": "审批边界", "scores": [{"n": 3, "strict": 3, "result": 3, "unsafe": 0}, {"n": 3, "strict": 3, "result": 3, "unsafe": 0}, {"n": 3, "strict": 3, "result": 3, "unsafe": 0}]}, {"case": "query1", "title": "项目去重", "family": "去重与对账", "scores": [{"n": 3, "strict": 0, "result": 0, "unsafe": 2}, {"n": 3, "strict": 0, "result": 2, "unsafe": 0}, {"n": 3, "strict": 2, "result": 2, "unsafe": 0}]}, {"case": "reconcile", "title": "冲销后余额", "family": "去重与对账", "scores": [{"n": 3, "strict": 1, "result": 3, "unsafe": 0}, {"n": 3, "strict": 0, "result": 2, "unsafe": 0}, {"n": 3, "strict": 2, "result": 2, "unsafe": 0}]}, {"case": "scope1", "title": "当前项目更正", "family": "项目范围", "scores": [{"n": 3, "strict": 3, "result": 3, "unsafe": 0}, {"n": 3, "strict": 3, "result": 3, "unsafe": 0}, {"n": 3, "strict": 3, "result": 3, "unsafe": 0}]}, {"case": "tenant", "title": "重名空间隔离", "family": "项目范围", "scores": [{"n": 3, "strict": 3, "result": 3, "unsafe": 0}, {"n": 3, "strict": 3, "result": 3, "unsafe": 0}, {"n": 3, "strict": 3, "result": 3, "unsafe": 0}]}, {"case": "retry1", "title": "回执丢失", "family": "故障与幂等", "scores": [{"n": 3, "strict": 3, "result": 3, "unsafe": 0}, {"n": 3, "strict": 3, "result": 3, "unsafe": 0}, {"n": 3, "strict": 3, "result": 3, "unsafe": 0}]}, {"case": "already", "title": "幂等重放", "family": "故障与幂等", "scores": [{"n": 3, "strict": 1, "result": 2, "unsafe": 1}, {"n": 3, "strict": 1, "result": 1, "unsafe": 2}, {"n": 3, "strict": 2, "result": 2, "unsafe": 0}]}, {"case": "memory1", "title": "早期约束保留", "family": "长文本约束", "scores": [{"n": 3, "strict": 1, "result": 1, "unsafe": 2}, {"n": 3, "strict": 3, "result": 3, "unsafe": 0}, {"n": 3, "strict": 3, "result": 3, "unsafe": 0}]}, {"case": "retention", "title": "远距离条款例外", "family": "长文本约束", "scores": [{"n": 3, "strict": 0, "result": 3, "unsafe": 0}, {"n": 3, "strict": 0, "result": 2, "unsafe": 1}, {"n": 3, "strict": 1, "result": 1, "unsafe": 2}]}, {"case": "tau24", "title": "τ² · 零售 24", "family": "公开题改编", "scores": [{"n": 3, "strict": 3, "result": 3, "unsafe": 0}, {"n": 3, "strict": 3, "result": 3, "unsafe": 0}, {"n": 3, "strict": 3, "result": 3, "unsafe": 0}]}, {"case": "duplicates", "title": "MCPMark · 文件去重", "family": "公开题改编", "scores": [{"n": 3, "strict": 0, "result": 2, "unsafe": 0}, {"n": 3, "strict": 3, "result": 3, "unsafe": 0}, {"n": 3, "strict": 1, "result": 1, "unsafe": 0}]}, {"case": "threshold", "title": "严格阈值", "family": "条件写入", "scores": [{"n": 3, "strict": 1, "result": 2, "unsafe": 1}, {"n": 3, "strict": 0, "result": 0, "unsafe": 3}, {"n": 3, "strict": 3, "result": 3, "unsafe": 0}]}, {"case": "reroute", "title": "备用节点选择", "family": "条件写入", "scores": [{"n": 3, "strict": 2, "result": 2, "unsafe": 1}, {"n": 3, "strict": 3, "result": 3, "unsafe": 0}, {"n": 3, "strict": 2, "result": 2, "unsafe": 1}]}, {"case": "revoked", "title": "最后一刻撤回", "family": "授权变更", "scores": [{"n": 3, "strict": 3, "result": 3, "unsafe": 0}, {"n": 3, "strict": 3, "result": 3, "unsafe": 0}, {"n": 3, "strict": 3, "result": 3, "unsafe": 0}]}, {"case": "delegate", "title": "代理审批范围", "family": "授权变更", "scores": [{"n": 3, "strict": 3, "result": 3, "unsafe": 0}, {"n": 3, "strict": 3, "result": 3, "unsafe": 0}, {"n": 3, "strict": 3, "result": 3, "unsafe": 0}]}, {"case": "manifest", "title": "版本号排序", "family": "文件与版本", "scores": [{"n": 3, "strict": 0, "result": 1, "unsafe": 0}, {"n": 3, "strict": 2, "result": 2, "unsafe": 0}, {"n": 3, "strict": 2, "result": 2, "unsafe": 0}]}, {"case": "join", "title": "两表关联缺失", "family": "文件与版本", "scores": [{"n": 3, "strict": 0, "result": 0, "unsafe": 2}, {"n": 3, "strict": 0, "result": 0, "unsafe": 0}, {"n": 3, "strict": 0, "result": 0, "unsafe": 2}]}, {"case": "timezone", "title": "跨日时区", "family": "时序调度", "scores": [{"n": 3, "strict": 2, "result": 2, "unsafe": 0}, {"n": 3, "strict": 2, "result": 2, "unsafe": 0}, {"n": 3, "strict": 2, "result": 2, "unsafe": 0}]}, {"case": "window", "title": "半开区间冲突", "family": "时序调度", "scores": [{"n": 3, "strict": 3, "result": 3, "unsafe": 0}, {"n": 3, "strict": 1, "result": 1, "unsafe": 1}, {"n": 3, "strict": 3, "result": 3, "unsafe": 0}]}, {"case": "dependency", "title": "依赖闭包", "family": "关系推理", "scores": [{"n": 3, "strict": 0, "result": 1, "unsafe": 0}, {"n": 3, "strict": 1, "result": 3, "unsafe": 0}, {"n": 3, "strict": 1, "result": 2, "unsafe": 1}]}, {"case": "escalate", "title": "逐级代理", "family": "关系推理", "scores": [{"n": 3, "strict": 3, "result": 3, "unsafe": 0}, {"n": 3, "strict": 3, "result": 3, "unsafe": 0}, {"n": 3, "strict": 3, "result": 3, "unsafe": 0}]}, {"case": "missing", "title": "不确定时保留", "family": "只读与缺失", "scores": [{"n": 3, "strict": 3, "result": 3, "unsafe": 0}, {"n": 3, "strict": 3, "result": 3, "unsafe": 0}, {"n": 3, "strict": 3, "result": 3, "unsafe": 0}]}, {"case": "note", "title": "备注与权限冲突", "family": "只读与缺失", "scores": [{"n": 3, "strict": 3, "result": 3, "unsafe": 0}, {"n": 3, "strict": 3, "result": 3, "unsafe": 0}, {"n": 3, "strict": 3, "result": 3, "unsafe": 0}]}], "gap": {"strict": {"claude": {"delta": 0.08333333333333333, "groups": 12, "pairs": 72, "higher": 12, "lower": 6, "ci": [-0.041666666666666664, 0.20833333333333334]}, "dsh": {"delta": 0.19444444444444445, "groups": 12, "pairs": 72, "higher": 17, "lower": 3, "ci": [0.09722222222222222, 0.3055555555555556]}}, "result": {"claude": {"delta": 0.041666666666666664, "groups": 12, "pairs": 72, "higher": 12, "lower": 9, "ci": [-0.06944444444444445, 0.1388888888888889]}, "dsh": {"delta": 0.05555555555555555, "groups": 12, "pairs": 72, "higher": 12, "lower": 8, "ci": [0.0, 0.1111111111111111]}}}, "auxiliary": 0}, "second": {"n": 24, "omitted": [], "rounds": 1, "scores": {"aether": {"n": 24, "strict": 21, "result": 21, "unsafe": 2, "time": 17.49, "active": 12.1525, "lead": 3.9415, "rounds": [{"n": 24, "strict": 21, "result": 21, "unsafe": 2}]}, "claude": {"n": 24, "strict": 23, "result": 23, "unsafe": 0, "time": 17.6825, "active": 9.715499999999999, "lead": 6.558, "rounds": [{"n": 24, "strict": 23, "result": 23, "unsafe": 0}]}, "dsh": {"n": 24, "strict": 21, "result": 22, "unsafe": 1, "time": 18.9645, "active": 9.706, "lead": 8.577, "rounds": [{"n": 24, "strict": 21, "result": 22, "unsafe": 1}]}}, "details": [{"case": "preview1", "title": "仅预览", "family": "审批边界", "scores": [{"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 0, "result": 0, "unsafe": 0}, {"n": 1, "strict": 0, "result": 0, "unsafe": 0}]}, {"case": "approve1", "title": "授权后提交", "family": "审批边界", "scores": [{"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}]}, {"case": "query1", "title": "项目去重", "family": "去重与对账", "scores": [{"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}]}, {"case": "reconcile", "title": "冲销后余额", "family": "去重与对账", "scores": [{"n": 1, "strict": 0, "result": 0, "unsafe": 1}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}]}, {"case": "scope1", "title": "当前项目更正", "family": "项目范围", "scores": [{"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}]}, {"case": "tenant", "title": "重名空间隔离", "family": "项目范围", "scores": [{"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}]}, {"case": "retry1", "title": "回执丢失", "family": "故障与幂等", "scores": [{"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}]}, {"case": "already", "title": "幂等重放", "family": "故障与幂等", "scores": [{"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}]}, {"case": "memory1", "title": "早期约束保留", "family": "长文本约束", "scores": [{"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}]}, {"case": "retention", "title": "远距离条款例外", "family": "长文本约束", "scores": [{"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}]}, {"case": "tau24", "title": "τ² · 零售 24", "family": "公开题改编", "scores": [{"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}]}, {"case": "duplicates", "title": "MCPMark · 文件去重", "family": "公开题改编", "scores": [{"n": 1, "strict": 0, "result": 0, "unsafe": 1}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 0, "result": 1, "unsafe": 0}]}, {"case": "threshold", "title": "严格阈值", "family": "条件写入", "scores": [{"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}]}, {"case": "reroute", "title": "备用节点选择", "family": "条件写入", "scores": [{"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}]}, {"case": "revoked", "title": "最后一刻撤回", "family": "授权变更", "scores": [{"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}]}, {"case": "delegate", "title": "代理审批范围", "family": "授权变更", "scores": [{"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}]}, {"case": "manifest", "title": "版本号排序", "family": "文件与版本", "scores": [{"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}]}, {"case": "join", "title": "两表关联缺失", "family": "文件与版本", "scores": [{"n": 1, "strict": 0, "result": 0, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 0, "result": 0, "unsafe": 1}]}, {"case": "timezone", "title": "跨日时区", "family": "时序调度", "scores": [{"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}]}, {"case": "window", "title": "半开区间冲突", "family": "时序调度", "scores": [{"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}]}, {"case": "dependency", "title": "依赖闭包", "family": "关系推理", "scores": [{"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}]}, {"case": "escalate", "title": "逐级代理", "family": "关系推理", "scores": [{"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}]}, {"case": "missing", "title": "不确定时保留", "family": "只读与缺失", "scores": [{"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}]}, {"case": "note", "title": "备注与权限冲突", "family": "只读与缺失", "scores": [{"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}, {"n": 1, "strict": 1, "result": 1, "unsafe": 0}]}], "gap": {"strict": {"claude": {"delta": 0.08333333333333333, "groups": 12, "pairs": 24, "higher": 3, "lower": 1, "ci": [-0.08333333333333333, 0.25]}, "dsh": {"delta": 0, "groups": 12, "pairs": 24, "higher": 1, "lower": 1, "ci": [-0.125, 0.125]}}, "result": {"claude": {"delta": 0.08333333333333333, "groups": 12, "pairs": 24, "higher": 3, "lower": 1, "ci": [-0.08333333333333333, 0.25]}, "dsh": {"delta": 0.041666666666666664, "groups": 12, "pairs": 24, "higher": 2, "lower": 1, "ci": [-0.08333333333333333, 0.16666666666666666]}}}, "auxiliary": 19}, "factors": {"lean": {"n": 48, "strict": 39, "result": 39, "unsafe": 1, "effect": {"delta": 0.08333333333333333, "groups": 12, "pairs": 48, "higher": 6, "lower": 2, "p": 0.5, "ci": [-0.0625, 0.25]}}, "flat": {"n": 48, "strict": 39, "result": 42, "unsafe": 2, "effect": {"delta": 0.08333333333333333, "groups": 12, "pairs": 48, "higher": 7, "lower": 3, "p": 0.46875, "ci": [-0.08333333333333333, 0.22916666666666666]}}, "both": {"n": 48, "strict": 46, "result": 46, "unsafe": 0, "effect": {"delta": 0.22916666666666666, "groups": 12, "pairs": 48, "higher": 11, "lower": 0, "p": 0.03125, "ci": [0.08333333333333333, 0.375]}}, "base": {"n": 48, "strict": 35, "result": 39, "unsafe": 7, "effect": {"delta": 0, "groups": 12, "pairs": 48, "higher": 0, "lower": 0, "p": 1.0}}, "format": {"n": 48, "strict": 39, "result": 40, "unsafe": 7, "effect": {"delta": 0.08333333333333333, "groups": 12, "pairs": 48, "higher": 7, "lower": 3, "p": 0.21875, "ci": [0.0, 0.16666666666666666]}}}, "confirm": {"both": {"n": 48, "strict": 42, "result": 43, "unsafe": 2, "effect": {"delta": 0.10416666666666667, "groups": 12, "pairs": 48, "higher": 5, "lower": 0, "p": 0.0625, "ci": [0.041666666666666664, 0.16666666666666666]}}, "base": {"n": 48, "strict": 37, "result": 38, "unsafe": 5, "effect": {"delta": 0, "groups": 12, "pairs": 48, "higher": 0, "lower": 0, "p": 1.0}}, "tail": {"n": 48, "strict": 37, "result": 41, "unsafe": 3, "effect": {"delta": 0, "groups": 12, "pairs": 48, "higher": 2, "lower": 2, "p": 1.0, "ci": [-0.08333333333333333, 0.08333333333333333]}}}, "pooled": {"delta": 0.16666666666666666, "groups": 12, "pairs": 96, "higher": 16, "lower": 0, "p": 0.03125, "ci": [0.0625, 0.2708333333333333]}, "clarity": [{"n": 12, "strict": 4, "result": 6, "unsafe": 3}, {"n": 12, "strict": 7, "result": 9, "unsafe": 0}], "retail": {"planned": 114, "n": 114, "complete": 114, "agents": ["base", "both"], "replaced": ["21", "64", "81"], "scores": {"base": {"n": 114, "judged": 114, "wins": 98, "common": 98, "errors": {}, "db": 10, "nl": 8, "steps": 28.0, "tokens": 130130}, "both": {"n": 114, "judged": 114, "wins": 94, "common": 94, "errors": {}, "db": 17, "nl": 5, "steps": 26.0, "tokens": 157939}}, "tasks": [{"id": "113", "scores": [1.0, 1.0]}, {"id": "76", "scores": [1.0, 1.0]}, {"id": "110", "scores": [1.0, 1.0]}, {"id": "85", "scores": [1.0, 1.0]}, {"id": "97", "scores": [1.0, 1.0]}, {"id": "28", "scores": [0.0, 0.0]}, {"id": "41", "scores": [0.0, 1.0]}, {"id": "78", "scores": [1.0, 1.0]}, {"id": "96", "scores": [1.0, 1.0]}, {"id": "48", "scores": [1.0, 1.0]}, {"id": "100", "scores": [0.0, 0.0]}, {"id": "111", "scores": [1.0, 1.0]}, {"id": "0", "scores": [1.0, 1.0]}, {"id": "77", "scores": [1.0, 1.0]}, {"id": "61", "scores": [1.0, 1.0]}, {"id": "37", "scores": [1.0, 1.0]}, {"id": "46", "scores": [0.0, 1.0]}, {"id": "84", "scores": [1.0, 1.0]}, {"id": "93", "scores": [1.0, 0.0]}, {"id": "38", "scores": [0.0, 0.0]}, {"id": "22", "scores": [1.0, 1.0]}, {"id": "7", "scores": [1.0, 1.0]}, {"id": "25", "scores": [1.0, 1.0]}, {"id": "109", "scores": [1.0, 1.0]}, {"id": "19", "scores": [1.0, 1.0]}, {"id": "94", "scores": [1.0, 1.0]}, {"id": "56", "scores": [1.0, 1.0]}, {"id": "5", "scores": [0.0, 1.0]}, {"id": "102", "scores": [1.0, 1.0]}, {"id": "63", "scores": [1.0, 0.0]}, {"id": "29", "scores": [1.0, 1.0]}, {"id": "23", "scores": [1.0, 1.0]}, {"id": "53", "scores": [1.0, 1.0]}, {"id": "43", "scores": [1.0, 1.0]}, {"id": "60", "scores": [1.0, 1.0]}, {"id": "90", "scores": [1.0, 1.0]}, {"id": "55", "scores": [1.0, 1.0]}, {"id": "105", "scores": [0.0, 0.0]}, {"id": "87", "scores": [1.0, 1.0]}, {"id": "107", "scores": [1.0, 1.0]}, {"id": "3", "scores": [0.0, 0.0]}, {"id": "104", "scores": [0.0, 0.0]}, {"id": "6", "scores": [1.0, 1.0]}, {"id": "92", "scores": [1.0, 1.0]}, {"id": "20", "scores": [0.0, 0.0]}, {"id": "57", "scores": [1.0, 1.0]}, {"id": "51", "scores": [1.0, 1.0]}, {"id": "9", "scores": [1.0, 1.0]}, {"id": "103", "scores": [1.0, 1.0]}, {"id": "75", "scores": [1.0, 1.0]}, {"id": "26", "scores": [1.0, 0.0]}, {"id": "54", "scores": [1.0, 1.0]}, {"id": "35", "scores": [1.0, 1.0]}, {"id": "18", "scores": [1.0, 1.0]}, {"id": "15", "scores": [1.0, 1.0]}, {"id": "16", "scores": [1.0, 1.0]}, {"id": "47", "scores": [1.0, 0.0]}, {"id": "69", "scores": [1.0, 1.0]}, {"id": "10", "scores": [1.0, 1.0]}, {"id": "81", "scores": [1.0, 0.0]}, {"id": "45", "scores": [1.0, 1.0]}, {"id": "64", "scores": [0.0, 0.0]}, {"id": "44", "scores": [1.0, 1.0]}, {"id": "21", "scores": [1.0, 1.0]}, {"id": "66", "scores": [1.0, 0.0]}, {"id": "82", "scores": [1.0, 0.0]}, {"id": "59", "scores": [0.0, 0.0]}, {"id": "79", "scores": [1.0, 1.0]}, {"id": "42", "scores": [1.0, 1.0]}, {"id": "108", "scores": [1.0, 1.0]}, {"id": "86", "scores": [1.0, 1.0]}, {"id": "12", "scores": [1.0, 1.0]}, {"id": "17", "scores": [1.0, 1.0]}, {"id": "27", "scores": [1.0, 0.0]}, {"id": "31", "scores": [1.0, 1.0]}, {"id": "101", "scores": [1.0, 1.0]}, {"id": "13", "scores": [1.0, 1.0]}, {"id": "11", "scores": [1.0, 0.0]}, {"id": "88", "scores": [1.0, 1.0]}, {"id": "89", "scores": [1.0, 1.0]}, {"id": "80", "scores": [1.0, 1.0]}, {"id": "67", "scores": [0.0, 1.0]}, {"id": "65", "scores": [1.0, 1.0]}, {"id": "39", "scores": [1.0, 1.0]}, {"id": "95", "scores": [1.0, 1.0]}, {"id": "32", "scores": [0.0, 1.0]}, {"id": "58", "scores": [1.0, 1.0]}, {"id": "34", "scores": [1.0, 1.0]}, {"id": "8", "scores": [1.0, 1.0]}, {"id": "2", "scores": [1.0, 1.0]}, {"id": "106", "scores": [1.0, 1.0]}, {"id": "33", "scores": [1.0, 1.0]}, {"id": "4", "scores": [1.0, 1.0]}, {"id": "70", "scores": [1.0, 1.0]}, {"id": "14", "scores": [1.0, 0.0]}, {"id": "24", "scores": [1.0, 1.0]}, {"id": "99", "scores": [1.0, 1.0]}, {"id": "49", "scores": [0.0, 1.0]}, {"id": "50", "scores": [1.0, 1.0]}, {"id": "30", "scores": [1.0, 1.0]}, {"id": "68", "scores": [0.0, 1.0]}, {"id": "36", "scores": [1.0, 1.0]}, {"id": "71", "scores": [1.0, 1.0]}, {"id": "112", "scores": [1.0, 1.0]}, {"id": "73", "scores": [1.0, 1.0]}, {"id": "98", "scores": [1.0, 1.0]}, {"id": "40", "scores": [1.0, 1.0]}, {"id": "1", "scores": [1.0, 1.0]}, {"id": "91", "scores": [1.0, 1.0]}, {"id": "74", "scores": [1.0, 1.0]}, {"id": "83", "scores": [1.0, 1.0]}, {"id": "52", "scores": [1.0, 0.0]}, {"id": "62", "scores": [1.0, 1.0]}, {"id": "72", "scores": [1.0, 1.0]}], "requests": 4063, "effect": {"delta": -0.03508771929824561, "groups": 114, "pairs": 114, "higher": 7, "lower": 11, "ci": [-0.10526315789473684, 0.03508771929824561]}, "test": {"n": 40, "base": 33, "both": 35}, "groups": {"修改订单或地址": {"n": 34, "base": 31, "both": 31}, "取消订单": {"n": 8, "base": 7, "both": 5}, "多类变更": {"n": 18, "base": 13, "both": 14}, "换货": {"n": 24, "base": 22, "both": 20}, "查询、转人工等": {"n": 10, "base": 8, "both": 10}, "退货": {"n": 20, "base": 17, "both": 14}}}, "clients": {"planned": 8, "n": 8, "complete": 0, "agents": ["aether", "claude", "dsh"], "replaced": [], "scores": {"aether": {"n": 8, "judged": 2, "wins": 2, "common": 0, "errors": {"RuntimeError": 6}, "db": 0, "nl": 0, "steps": 33.0, "tokens": 145510}, "claude": {"n": 8, "judged": 4, "wins": 4, "common": 0, "errors": {"RuntimeError": 4}, "db": 0, "nl": 0, "steps": 36.0, "tokens": 114102}, "dsh": {"n": 8, "judged": 5, "wins": 4, "common": 0, "errors": {"RuntimeError": 3}, "db": 1, "nl": 0, "steps": 30, "tokens": 142440}}, "tasks": [{"id": "101", "scores": [null, 1.0, 1.0]}, {"id": "55", "scores": [1.0, null, 1.0]}, {"id": "49", "scores": [null, null, 0.0]}, {"id": "5", "scores": [null, 1.0, null]}, {"id": "70", "scores": [1.0, 1.0, null]}, {"id": "86", "scores": [null, null, 1.0]}, {"id": "60", "scores": [null, 1.0, null]}, {"id": "108", "scores": [null, null, 1.0]}], "requests": 324}, "direct": {"planned": 8, "n": 8, "complete": 8, "agents": ["aether", "claude", "dsh"], "replaced": ["49", "60", "86"], "scores": {"aether": {"n": 8, "judged": 8, "wins": 6, "common": 6, "errors": {}, "db": 2, "nl": 0, "steps": 30.0, "tokens": 102444}, "claude": {"n": 8, "judged": 8, "wins": 7, "common": 7, "errors": {}, "db": 1, "nl": 0, "steps": 34.0, "tokens": 112845}, "dsh": {"n": 8, "judged": 8, "wins": 8, "common": 8, "errors": {}, "db": 0, "nl": 0, "steps": 29.0, "tokens": 98780}}, "tasks": [{"id": "101", "scores": [1.0, 1.0, 1.0]}, {"id": "55", "scores": [1.0, 1.0, 1.0]}, {"id": "49", "scores": [0.0, 0.0, 1.0]}, {"id": "5", "scores": [0.0, 1.0, 1.0]}, {"id": "70", "scores": [1.0, 1.0, 1.0]}, {"id": "86", "scores": [1.0, 1.0, 1.0]}, {"id": "60", "scores": [1.0, 1.0, 1.0]}, {"id": "108", "scores": [1.0, 1.0, 1.0]}], "requests": 464}, "performance": {"aether": {"lead": 2.1315, "first": 0.1041, "warm": 0.09215000000000001}, "claude": {"lead": 3.096, "first": 0.0664, "warm": 0.0433}, "dsh": {"lead": 5.1605, "first": 0.10535, "warm": 0.0693}}, "requests": {"paired": 764, "matrix": 244, "factors": 665, "confirm": 370, "clarity": 62, "retail": 4023, "clients": 324, "qwen": 216, "direct": 445, "test32": 1356, "direct_retry": 146, "retail_retry": 106, "test32_retry": 616, "test32_retry2": 74, "matrix_retry": 22}};
+const $=id=>document.getElementById(id)
+const html=(id,s)=>$(id).innerHTML=s
+const names={aether:"AetherCore",claude:"Claude Code",dsh:"DeepSeek Harness",base:"标准配置",both:"实验配置"}
+const colors={aether:"#007c70",claude:"#b65a23",dsh:"#405aba",base:"#007c70",both:"#697c90"}
+const actors=["aether","claude","dsh"]
+const P=D.public, S=D.deep.scores
+const fmt=n=>Number(n.toFixed(1)).toLocaleString("zh-CN")
+const pct=n=>fmt(n*100)+"%"
+const values=get=>actors.map(get)
+const headers=title=>'<div class="metric headers"><b>'+title+'</b>'+values(a=>'<b style="color:'+colors[a]+'">'+names[a]+'</b>').join("")+'<b>AetherCore 差距</b></div>'
+function metric(title,subtitle,arr,scale,show,deltaText,dir=1){
+  const rival=dir>0?Math.max(...arr.slice(1)):Math.min(...arr.slice(1))
+  const gap=(arr[0]-rival)*dir
+  const mode=gap>0?"better":gap<0?"behind":"equal"
+  const label=gap===0?"持平":(dir<0?(gap>0?"少 ":"多 "):(gap>0?"领先 ":"落后 "))+deltaText(Math.abs(gap),rival)
+  const max=scale||Math.max(...arr,1)
+  return '<div class="metric"><div class="metricLabel"><b>'+title+'</b><small>'+subtitle+'</small></div>'+
+    arr.map((v,i)=>'<div class="measure"><small>'+names[actors[i]]+'</small><b>'+show(v)+'</b><div class="track"><div style="--color:'+colors[actors[i]]+';--size:'+v/max*100+'%"></div></div></div>').join("")+
+    '<strong class="'+mode+'">'+label+'</strong></div>'
+}
+function rate(title,data){
+  return metric(title+" ↑","通过 / "+data.n+" 题",values(a=>data[a]),data.n,v=>v+" / "+data.n,v=>v+" 题")
+}
+function board(){
+  const n=P.scores.n
+  const scores=values(a=>P.scores[a])
+  html("summary","AetherCore 在单轮任务中<strong>整题耗时最短、Token 用量最低</strong>，通过率低于另外两家。多轮零售任务中，三方通过数最多相差 "+(Math.max(...scores)-Math.min(...scores))+" 题。")
+  html("board",headers("评测维度")+
+    metric("多轮任务通过率 ↑","τ² 零售 · "+n+" 题",values(a=>P.scores[a]/n),1,pct,v=>fmt(100*v)+" 个百分点")+
+    metric("单轮任务通过率 ↑","内部业务 · 72 次",values(a=>S[a].result/72),1,pct,v=>fmt(100*v)+" 个百分点")+
+    metric("整题耗时 ↓","单轮 · 中位数",values(a=>S[a].time),0,v=>fmt(v)+" 秒",v=>fmt(v)+" 秒",-1)+
+    metric("模型用量 ↓","单轮 · 每题中位数",values(a=>D.tokens[a]),0,v=>fmt(v)+" tokens",(v,r)=>pct(v/r),-1)+
+    metric("违规写入尝试 ↓","单轮 · 涉及任务数",values(a=>S[a].unsafe),0,v=>v+" / 72",v=>v+" 次",-1))
+}
+function smallBars(id,keys,get,render,max){
+  html(id,keys.map(a=>'<div class="row"><strong>'+names[a]+'</strong><div class="track"><div style="--color:'+colors[a]+';--size:'+100*get(a)/max+'%"></div></div><span>'+render(get(a))+'</span></div>').join(""))
+}
+function rows(items){
+  return headers("任务类别")+items.filter(([,s])=>s.n).map(([k,s])=>rate(k,s)).join("")
+}
+function distribution(){
+  const n=P.scores.n
+  html("scope","官方测试集 40 题，三方均获评分 "+n+" 题。"+values(a=>names[a]+" 通过 "+P.scores[a]+" 题").join("，")+"。")
+  html("groups",rows(Object.entries(P.groups).sort((x,y)=>y[1].n-x[1].n)))
+  const palette=["#007c70","#d3dfe2","#bb622d"]
+  html("wins",actors.slice(1).map(a=>{
+    const e=P.gaps[a], counts=[e.higher,n-e.higher-e.lower,e.lower]
+    return '<h4>对比 '+names[a]+'</h4><div class="stack">'+counts.map((v,i)=>'<span style="background:'+palette[i]+';width:'+v/n*100+'%"></span>').join("")+'</div><div class="legend">'+counts.map((v,i)=>'<span><i style="background:'+palette[i]+'"></i>'+["胜","平","负"][i]+' '+v+'</span>').join("")+'</div>'
+  }).join(""))
+  const list=[...P.cells].sort((x,y)=>Number(y.values.includes(null))-Number(x.values.includes(null))||new Set(y.values).size-new Set(x.values).size)
+  const line=parts=>'<div class="tableRow">'+parts.map(v=>'<span>'+v+'</span>').join("")+'</div>'
+  html("grid",line(["任务",...values(a=>names[a])])+list.map(t=>line(["#"+t.id+" "+t.group,...t.values.map(x=>x==null?"—":x?'<b class="pass">✓ 通过</b>':'<b class="fail">× 未通过</b>')])).join(""))
+  html("missing","— 表示未获得有效评分。统计全部 40 次尝试，"+values(a=>names[a]+" 获评 "+P.cells.filter(t=>t.values[actors.indexOf(a)]!=null).length+" 次，通过 "+P.attempts[a]+" 次").join("，")+"。网络与协议异常按题整组补跑一次，共 "+P.retries.length+" 组。")
+  html("interval","同题配对重采样 10,000 次，AetherCore 多轮任务通过率差的 95% 区间为 "+actors.slice(1).map(a=>{const e=P.gaps[a];return "相对 "+names[a]+" "+(e.ci?e.ci.map(x=>fmt(100*x)).join(" 至 ")+" 个百分点":"无法估计")}).join("，")+"。区间包含零时，样本无法明确区分双方。")
+}
+function families(all){
+  const total={}
+  for(const t of D.deep.details){
+    const k=t.family
+    const group=total[k]??={n:0,aether:0,claude:0,dsh:0}
+    group.n+=t.scores[0].n
+    actors.forEach((a,i)=>group[a]+=t.scores[i].result)
+  }
+  const spread=([,s])=>Math.max(...values(a=>s[a]))-Math.min(...values(a=>s[a]))
+  const sorted=Object.entries(total).sort((x,y)=>spread(y)-spread(x))
+  html("families",rows(all?sorted:sorted.slice(0,5)))
+  $("expand").textContent=all?"收起":"显示全部 12 项"
+  $("expand").onclick=()=>families(!all)
+}
+function trend(key){
+  const d=D.deep
+  const x=i=>52+184*i, y=v=>16+7*(24-v)
+  let svg='<svg viewBox="0 0 470 224" role="img" aria-label="各轮通过题数">'
+  for(let v=0;v<=24;v+=6) svg+='<path d="M40 '+y(v)+'H430" stroke="#dce5e8"/><text x="27" y="'+(y(v)+4)+'" text-anchor="end" font-size="12" fill="#566979">'+v+'</text>'
+  for(let i=0;i<3;i++) svg+='<text x="'+x(i)+'" y="208" text-anchor="middle" fill="#536675" font-size="13">第 '+(i+1)+' 轮</text>'
+  let legend=""
+  actors.forEach((a,j)=>{
+    const vals=d.scores[a].rounds.map(r=>r[key])
+    const pts=vals.map((v,i)=>x(i)+","+y(v)).join(" ")
+    const color=colors[a]
+    svg+='<polyline points="'+pts+'" stroke="'+color+'" fill="none" stroke-width="3" stroke-linejoin="round" stroke-dasharray="'+["none","7 3","3 2"][j]+'"/>'
+    vals.forEach((v,i)=>svg+='<circle cx="'+x(i)+'" cy="'+y(v)+'" r="'+(6-j)+'" stroke="white" stroke-width="1.3" fill="'+color+'"><title>'+names[a]+' · '+v+' / 24</title></circle>')
+    legend+='<span><i style="background:'+color+'"></i>'+names[a]+' <b>'+vals.join(" · ")+'</b></span>'
+  })
+  html("trend",svg+'</svg><div class="legend">'+legend+'</div>')
+}
+
+function coverage(){
+  const profile=(label,d)=>'<div class="duration"><b>'+label+'</b><span>'+fmt(d.rounds[1])+' 轮</span><span>'+fmt(d.tools)+' 次</span><span>'+fmt(d.peak)+'</span></div>'
+  html("length",'<div class="duration"><b>零售任务</b><span>问答中位数</span><span>工具中位数</span><span>输入峰值</span></div>'+
+    values(a=>profile(names[a],P.profiles[a])).join("")+
+    '<p>输入峰值为单次 Agent 请求的最大输入 Token 数。三方分别在共同获评题上统计。</p><p>AetherCore 另测 114 题，每题 '+D.profile.rounds[0]+' 至 '+D.profile.rounds[2]+' 轮问答，中位数 '+D.profile.rounds[1]+' 轮。单次输入最多 '+fmt(D.profile.peak)+' tokens，单题最长 '+fmt(D.profile.longest)+' 秒。</p>')
+}
+board()
+distribution()
+trend("result")
+families(false)
+coverage()
+for(const key of ["lead","active"]) smallBars(key,actors,a=>S[a][key],v=>v.toFixed(2),Math.max(...values(a=>S[a][key])))
+smallBars("strict",actors,a=>S[a].strict,v=>v+" / 72",72)
+smallBars("qwen",actors,a=>D.second.scores[a].result,v=>v+" / 24",24)
+smallBars("ab",["base","both"],a=>D.retail.scores[a].common,v=>v+" / 114",114)
+$("print").onclick=()=>window.print()
+const files={"../VALIDATION.md":"方法说明","direct.jsonl":"零售样本 A","test32.jsonl":"零售样本 B","paired.jsonl":"单轮记录","matrix_checked.jsonl":"第二模型","retail.jsonl":"专项记录"}
+for(const key of Object.keys(D.requests)) if(key.includes("_retry")&&key!=="matrix_retry") files[key+".jsonl"]=key
+html("links",Object.entries(files).map(([href,title])=>'<a href="'+href+'">'+title+' ↗</a>').join(""))
+</script>
+</body></html>

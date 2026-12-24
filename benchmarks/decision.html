@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AetherCore ｜ Agent 能力评估</title>
+<style>/*CSS*/</style>
+</head>
+<body>
+<header><div class="wrap nav"><strong><i aria-hidden="true">∷</i> AetherCore <small> / 能力评估</small></strong>
+<nav><a href="#performance">能力概览</a><a href="#retail">多轮任务</a><a href="#business">单轮任务</a><a href="#coverage">评测范围</a></nav>
+<button id="print">打印 / PDF</button></div></header>
+<main class="wrap">
+<div class="intro"><div class="eyebrow">AGENT BENCHMARK　 /　 DEEPSEEK V4.1 FLASH</div>
+<h1>AetherCore 三方能力评估</h1>
+<p id="summary"></p></div>
+<section id="performance">
+<div class="heading"><h2>核心指标</h2><span class="chip">同一模型 · 同题对照</span></div>
+<div class="scorecard" id="board"></div>
+<p class="caption">↑ 越高越好　↓ 越低越好。每行独立刻度，差距以该项表现更好的对手为参照。违规写入包含被拦截的尝试。</p>
+<div class="pair takeaway">
+<article><h3>速度优势来自启动阶段</h3><p>AetherCore 发出首次业务请求的中位时间为 4.9 秒，另外两家为 8.2 秒和 10.8 秒。开始处理业务后，AetherCore 的耗时反而长约 2 秒。</p></article>
+<article><h3>优先提高写入准确性</h3><p>单轮任务中，AetherCore 有 9 次运行出现违规写入尝试。建议在用户改口时撤销旧授权，并在提交前核对操作类型、目标和参数。</p></article>
+</div>
+<p class="caption">评测范围为短时业务任务。40 道官方零售题中有 12 道受连接故障或超时影响，未计入三方通过率。当前样本不足以确定稳定的能力排名。</p>
+</section>
+<section id="retail">
+<div class="heading"><div><label>01　/　多轮任务</label><h2>零售业务完成率</h2></div><span class="chip">τ² Retail · 官方测试集</span></div>
+<p id="scope"></p>
+<article class="wide"><h3>各类任务通过数</h3><div id="groups"></div>
+<p class="caption">按参考操作归类。每类样本较少，仅用于定位具体问题。</p></article>
+<div class="pair">
+<article><h3>同题胜负分布</h3><p>以 AetherCore 为观察对象，平局含双方都通过或都未通过。</p><div id="wins"></div></article>
+<article><h3>关键风险与改进方向</h3><p><strong>用户改口后的操作一致性</strong></p><p>第 5 题顾客最终只要退水瓶，AetherCore 先调用换货再调用退货。建议在顾客更改要求后撤销先前确认。</p><p><strong>换货前的目标校验</strong></p><p>第 49 题三家均调用换货，仅 DeepSeek Harness 的订单状态符合要求。现有记录未保留完整参数，无法定位到具体字段。</p></article>
+</div>
+<details><summary>40 道任务明细与评分覆盖</summary><div id="grid"></div><p id="missing"></p></details>
+</section>
+<section id="business">
+<div class="heading"><div><label>02　/　单轮任务</label><h2>业务操作与响应效率</h2></div><span class="chip">24 题 × 3 次独立运行</span></div>
+<p>每次只发出一条用户指令。22 道内部设计题、2 道公开改编题，覆盖审批、对账、文件处理与故障恢复等场景。</p>
+<div class="pair"><article><h3>每轮通过题数 ↑</h3><div id="trend"></div><p class="caption">重复运行相同的 24 题。各轮均从新会话开始。</p></article>
+<article><h3>耗时构成</h3><p>启动到首次业务请求 ↓　单位为秒</p><div id="lead"></div><p>首次业务请求到最后一次业务响应 ↓　单位为秒</p><div id="active"></div><p class="caption">分别取中位数。业务阶段包含模型、网络及工具耗时。</p></article></div>
+<article class="wide"><div class="heading"><h3>能力分项</h3><button id="expand">显示全部</button></div><div id="families"></div>
+<p class="caption">每项 2 题，各运行 3 次。优先展示分差较大的项目。</p></article>
+<details><summary>第二模型验证 · Qwen3.8 Flash</summary><div id="qwen"></div><p>同题单轮验证。样本不足以推断跨模型排名。</p></details>
+</section>
+<section id="coverage">
+<label>03　/　评测范围</label><h2>对话长度与任务规模</h2>
+<div class="pair">
+<article><h3>单场任务规模</h3><div id="length"></div><p class="caption">轮数按顾客提出要求、Agent 回答的一次往返计算。排除初始问候与终止信号。工具调用另计。</p></article>
+<article><h3>尚未验证的能力</h3><p><strong>超长上下文</strong>　尚未覆盖 64K、128K 及以上的持续输入，也未检验多次压缩后的信息保持。</p><p><strong>长时间连续运行</strong>　尚未覆盖小时级执行、中断续跑、跨会话记忆或多 Agent 长程协作。当前结果仅适用于短时任务。</p></article>
+</div>
+<details><summary>评测协议与统计方法</summary>
+<p>三方均接入相同的 DeepSeek V4.1 Flash。τ² 采用官方模拟用户、工具环境、政策和奖励规则。适配层向三方统一展示 16 个业务函数。顾客和自然语言裁判使用同一模型，存在相关偏差。本报告仅评价指定配置。</p>
+<p>单轮任务要求读取正确记录、满足目标状态且无非法操作。结果评分允许说明文字，检查完整末行并归一化分隔符，文件操作由验证脚本判定。对严格格式有要求的场景另列如下。</p>
+<div id="strict"></div><p id="interval"></p>
+<p>运行版本为 AetherCore c7623ab、Claude Code 2.0.72 和 DeepSeek Harness 0.3.0-rc.4。Token 为每题全部模型请求的输入与输出之和，含辅助请求，不能直接换算为费用。</p></details>
+<details><summary>AetherCore 专项验证 · 114 道零售任务</summary><p>覆盖 74 道训练题与 40 道测试题。使用常驻 AetherCore 服务，分别评估标准配置和同时调整工具声明与答复规则的实验配置。</p><div id="ab"></div><p>标准配置在 40 道测试题上通过 33 题，实验配置通过 35 题。全量任务中实验配置的数据库状态错误从 10 次增至 17 次，平均模型用量增加约 21%。建议保留标准配置，单独验证写入前确认机制。</p></details>
+</section>
+<footer><strong>评测资料</strong><div id="links"></div></footer>
+</main>
+<script>const D=/*DATA*/;
+/*JS*/</script>
+</body></html>

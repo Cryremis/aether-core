@@ -25,6 +25,7 @@ docs/
 !/docs/infrastructure-recovery.md
 !/docs/market-skill-workspaces.md
 !/docs/harness-telemetry-and-eval.md
+!/docs/agent-benchmark-design.md
 .DS_Store
 Thumbs.db
 storage/sessions/

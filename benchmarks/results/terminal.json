@@ -1,0 +1,49 @@
+{
+  "checksum": "c1ca98766d4b95244cb48acfeeeef8bb30a2acee129bd25e3b6c38683b0b0016",
+  "tasks": {
+    "aether": {
+      "reward": 0.0,
+      "passed": 2,
+      "tests": 7,
+      "requests": 8,
+      "calls": 7,
+      "inp": 32656,
+      "out": 823,
+      "elapsed": 25.63,
+      "reason": "request_limit"
+    },
+    "claude": {
+      "reward": 0.0,
+      "passed": 2,
+      "tests": 7,
+      "requests": 8,
+      "calls": 10,
+      "inp": 40635,
+      "out": 1439,
+      "elapsed": 26.97,
+      "reason": "request_limit"
+    },
+    "dsh": {
+      "reward": 0.0,
+      "passed": 2,
+      "tests": 7,
+      "requests": 8,
+      "calls": 7,
+      "inp": 35712,
+      "out": 843,
+      "elapsed": 27.78,
+      "reason": "request_limit"
+    },
+    "nop": {
+      "reward": 0.0,
+      "passed": 2,
+      "tests": 7,
+      "requests": 0,
+      "calls": 0,
+      "inp": null,
+      "out": null,
+      "elapsed": null,
+      "reason": ""
+    }
+  }
+}
