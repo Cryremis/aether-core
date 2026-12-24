@@ -1,4 +1,7 @@
 """按需披露的技能工具包；与市场 HTTP 接口共用业务服务。"""
+import asyncio
+import copy
+
 from app.services.skill_authoring_service import skill_authoring_service
 from app.services.tool_result_service import ToolExecutionResult
 
@@ -45,9 +48,7 @@ def register_skill_tools(registry):
     for name, (description, properties, required) in DEFINITIONS.items():
         registry.register(name, description, {"properties": properties}, handler_for(name), required=required)
 
-    async def discover(session, arguments):
-        bundle = arguments.get("bundle_id")
-        query = str(arguments.get("query", "")).casefold()
+    def skill_permissions(session):
         allowed = set(session.allowed_tools) if session.allowed_tools is not None else set(DEFINITIONS)
         from app.services.skill_authoring_service import author_key
         try:
@@ -63,26 +64,61 @@ def register_skill_tools(registry):
             admin = bool(user and (user.role == "system_admin" or store_service.is_platform_admin(platform_id=session.platform_id, user_id=user.user_id)))
             if not admin:
                 allowed.difference_update(BUNDLES["skill_management"][1])
-        names = BUNDLES[bundle][1] if bundle in BUNDLES else [name for name, spec in DEFINITIONS.items() if query and query in (name + spec[0]).casefold()]
-        names = [name for name in names if name in allowed][:min(8, max(1, int(arguments.get("limit", 8))))]
-        session.loaded_skill_tools = list(dict.fromkeys([*session.loaded_skill_tools, *names]))
+        return allowed
+
+    async def discover(session, arguments, *, catalog=None):
+        bundle = arguments.get("bundle_id")
+        query = str(arguments.get("query", "")).casefold()
         from app.services.tool_service import tool_service
-        import asyncio
-        catalog = await asyncio.to_thread(tool_service.create_catalog_snapshot, session)
-        candidates = [s["function"] for s in catalog.schemas if s["function"]["name"] in names
-                      or (not bundle and s["function"]["name"] in catalog.host_descriptors_by_name
-                          and query in (s["function"]["name"] + s["function"].get("description", "")).casefold())]
+
+        provider = arguments.get("provider")
+        if provider:
+            if catalog is None:
+                catalog = await asyncio.to_thread(tool_service.create_catalog_snapshot, session)
+            descriptor = catalog.host_descriptors_by_name.get(provider, {})
+            if (not query.strip() or "discovery:provider" not in descriptor.get("tags", [])
+                    or descriptor.get("kind") == "mcp"):
+                return ToolExecutionResult.failure("tools.discovery", "发现源无效", code="INVALID_PROVIDER",
+                                                   message="请指定可用的宿主发现源和 query")
+            return await tool_service.execute(session, provider, {"query": arguments["query"]},
+                                              catalog_snapshot=catalog)
+        requested = set(arguments.get("names") or [])
+        names = BUNDLES[bundle][1] if bundle in BUNDLES else [
+            name for name, spec in DEFINITIONS.items()
+            if name in requested or (query and query in (name + spec[0]).casefold())
+        ]
+        if names:
+            allowed = await asyncio.to_thread(skill_permissions, session)
+            names = [name for name in names if name in allowed]
+        if catalog is None or names:
+            catalog = await asyncio.to_thread(tool_service.create_catalog_snapshot, session)
+        functions = catalog.functions
+        pool = (functions[name] for name in requested if name in functions) if (
+            requested and not query and not bundle
+        ) else functions.values()
+        candidates = [
+            f for f in pool
+            if f["name"] in names or (
+                not bundle and f["name"] in catalog.host_descriptors_by_name and
+                (f["name"] in requested or ((query or not requested) and
+                 query in (f["name"] + f.get("description", "")).casefold()))
+            )
+        ]
         candidates.sort(key=lambda f: (f["name"].casefold() != query, f["name"]))
         offset, limit = int(arguments.get("offset", 0)), min(8, max(1, int(arguments.get("limit", 8))))
         page = candidates[offset:offset + limit]
-        data = {"loaded": names, "tools": page}
+        names = [item["name"] for item in page if item["name"] in names]
+        if names:
+            session.loaded_skill_tools = list(dict.fromkeys([*session.loaded_skill_tools, *names]))
+        data = {"loaded": names, "tools": copy.deepcopy(page)}
         if offset + limit < len(candidates):
             data["next_offset"] = offset + limit
         return ToolExecutionResult.success("tools.loaded", "通过 call_tool 调用", data)
 
     registry.register("discover_tools", "查询宿主、MCP 或技能工具的参数定义。query 可填名称或关键词，留空列出宿主工具。技能包 skill_authoring 制作安装，skill_market 搜索发布，skill_management 管理。下一步用 call_tool 调用。",
                       {"properties": {"bundle_id": {"type": "string", "enum": list(BUNDLES)},
-                                      "query": S, "limit": NON_NEGATIVE_INTEGER, "offset": NON_NEGATIVE_INTEGER}}, discover)
+                                      "provider": {"type": "string", "description": "显式指定宿主发现工具名，发送 query 并按需加载匹配能力"},
+                                      "names": {"type":"array","items":S,"maxItems":8,"description":"批量查询已知名称，可一次查询最多八个工具"}, "query": S, "limit": NON_NEGATIVE_INTEGER, "offset": NON_NEGATIVE_INTEGER}}, discover)
 
 
 def visible_schemas(session, schemas):

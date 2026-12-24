@@ -1005,3 +1005,24 @@ def test_postgres_worker_real_sandbox_ownership_and_sync(database, monkeypatch):
 
     asyncio.run(exercise())
     store_service.append_agent_run_event(run_id=rid, event_type="completed", payload={}, status="completed")
+
+
+def test_job_cursors_and_resource_locks_survive_reconnect(database):
+    from app.cluster.database import close_pools, transaction
+    from app.services.resource_guard import _change
+    from app.services.shell_jobs import reserve, publish, poll
+
+    with transaction() as tx:
+        tx.execute("INSERT INTO workspace_nodes(workspace_id,node_id) VALUES(?,?)",
+                   ("cursor-recovery", settings.runtime_node_id))
+    assert reserve("cursor-handle", "first", "cursor-recovery")
+    assert publish("cursor-handle", "running", 3, "abc")
+    assert _change("claim", ("cursor", "item", 1), "exclusive")
+    close_pools()
+    assert not _change("claim", ("cursor", "item", 0), "reader")
+    assert _change("release", ("cursor", "item", 1), "exclusive")
+    assert poll("cursor-handle", "other", True) is None
+    assert poll("cursor-handle", "first", False)[3] == "abc"
+    assert poll("cursor-handle", "first", True)[5] == 1
+    publish("cursor-handle", "cancelled", 3, "abc")
+    assert not publish("cursor-handle", "running", 3, "abc")

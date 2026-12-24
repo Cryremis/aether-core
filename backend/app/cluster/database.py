@@ -170,7 +170,7 @@ def unit_of_work(*, events=False):
 
 def schema(*, migrate=False):
     migrations = []
-    for version in (1, 2, 3):
+    for version in (1, 2, 3, 4):
         source = files("app.cluster").joinpath(f"{version:03d}.sql").read_text(encoding="utf-8")
         migrations.append((version, hashlib.sha256(source.encode()).hexdigest(), source))
     with transaction() as tx:

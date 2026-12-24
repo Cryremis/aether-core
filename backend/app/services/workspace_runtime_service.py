@@ -112,6 +112,9 @@ class WorkspaceRuntimeService:
         run_id: str | None = None,
         output_callback: SandboxOutputCallback | None = None,
     ) -> SandboxCommandResult:
+        from app.services.shell_jobs import workspace_busy
+        if session is not None and await asyncio.to_thread(workspace_busy, workspace.workspace_id):
+            raise RuntimeBusyError(workspace.workspace_id, "工作区后台任务尚未结束，请续读或取消", {})
         workspace_id = workspace.workspace_id
         lock = self._locks[workspace_id]
         self._active_commands[workspace_id] += 1
@@ -170,7 +173,8 @@ class WorkspaceRuntimeService:
 
     async def rebuild_runtime(self, workspace: SandboxWorkspace, *, reason: str) -> dict[str, Any]:
         workspace_id = workspace.workspace_id
-        if self._active_commands.get(workspace_id, 0) > 0:
+        from app.services.shell_jobs import workspace_busy
+        if self._active_commands.get(workspace_id, 0) > 0 or await asyncio.to_thread(workspace_busy, workspace_id):
             raise RuntimeBusyError(
                 workspace_id=workspace_id,
                 summary="Workspace 仍有命令执行中，不能重建 runtime。",
@@ -369,6 +373,9 @@ class WorkspaceRuntimeService:
                 continue
             workspace_id = str(item["workspace_id"])
             if self._active_commands.get(workspace_id, 0) > 0:
+                continue
+            from app.services.shell_jobs import workspace_busy
+            if await asyncio.to_thread(workspace_busy, workspace_id):
                 continue
             if await asyncio.to_thread(store_service.workspace_has_active_work, workspace_id):
                 continue

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from functools import lru_cache
 import hashlib
 import json
 import logging
@@ -51,6 +52,12 @@ class ToolCatalogMutationResult:
     tool_count: int
 
 
+@lru_cache(maxsize=1024)
+def _check_schema(encoded: str) -> None:
+    # 仅缓存校验成功的结构，不缓存权限、宿主地址或执行结果。
+    Draft202012Validator.check_schema(json.loads(encoded))
+
+
 class ToolCatalogService:
     """Owns host tool state without assigning business meaning to tool groups."""
 
@@ -73,7 +80,11 @@ class ToolCatalogService:
                 normalized.setdefault(field, copy.deepcopy(default))
         input_schema = normalized.get("input_schema") or {}
         try:
-            Draft202012Validator.check_schema(input_schema)
+            encoded = json.dumps(input_schema, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+            if len(encoded) <= 8192:
+                _check_schema(encoded)
+            else:
+                Draft202012Validator.check_schema(input_schema)
         except SchemaError as exc:
             raise ToolCatalogValidationError(f"工具 {name} 的 input_schema 无效：{exc.message}") from exc
         return normalized
@@ -98,7 +109,7 @@ class ToolCatalogService:
         if len(encoded) > MAX_HOST_TOOL_CATALOG_BYTES:
             raise ToolCatalogValidationError("宿主工具目录不能超过 2 MiB")
 
-    def _ensure_initialized(self, session: AgentSession) -> None:
+    def _ensure_initialized(self, session: AgentSession) -> dict[str, tuple[str, ...]]:
         if not session.host_tool_collections and session.host_tools:
             collections: dict[str, list[dict[str, Any]]] = {}
             for descriptor in session.host_tools:
@@ -118,6 +129,7 @@ class ToolCatalogService:
             session.host_tools_fingerprint = fingerprint
         if session.host_tools and session.host_tools_revision < 1:
             session.host_tools_revision = 1
+        return sources
 
     @staticmethod
     def _assert_revision(session: AgentSession, expected_revision: int | None) -> None:
@@ -128,10 +140,9 @@ class ToolCatalogService:
 
     def snapshot(self, session: AgentSession) -> HostToolCatalogSnapshot:
         with self._lock:
-            self._ensure_initialized(session)
+            sources = self._ensure_initialized(session)
             descriptors = tuple(copy.deepcopy(session.host_tools))
             by_name = {str(item["name"]): item for item in descriptors}
-            _, sources = self._compose(session.host_tool_collections)
             return HostToolCatalogSnapshot(
                 revision=session.host_tools_revision,
                 fingerprint=session.host_tools_fingerprint,
