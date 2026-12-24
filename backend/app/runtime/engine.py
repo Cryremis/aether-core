@@ -296,6 +296,47 @@ class AgentEngine:
             await cleanup
             raise
 
+    async def _parallel_reads(self, session, run_id, batch, catalog, completed):
+        """只调度明确声明的宿主读操作。完成事件实时发出，历史由调用方按原序提交。"""
+        pending = {}
+        session.mark_tool_running(run_id, tool_call_id=batch[0][0], tool_name=batch[0][1])
+        try:
+            for key, name, args, display in batch:
+                yield make_event(session, "tool_started", id=key, tool_name=name,
+                                 tool_display=display, input=args, timeout_seconds=args.get("timeout_seconds"))
+                started = time.perf_counter()
+                task = self._start_tool_execution(
+                    session, tool_name=name, tool_input=args, run_id=run_id,
+                    tool_call_id=key, output_event_queue=asyncio.Queue(), catalog_snapshot=catalog,
+                )
+                pending[task] = (key, name, display, started)
+            while pending:
+                done, _ = await self._await_operation(session, run_id, asyncio.wait(
+                    pending, timeout=2, return_when=asyncio.FIRST_COMPLETED))
+                now = time.perf_counter()
+                if not done:
+                    for key, name, display, started in pending.values():
+                        yield make_event(session, "tool_progress", id=key, tool_name=name,
+                                         tool_display=display, elapsed_ms=int((now-started)*1000))
+                for task in done:
+                    key, name, display, started = pending.pop(task)
+                    try:
+                        result = task.result()
+                    except Exception as exc:
+                        result = ToolExecutionResult.failure("tool.execution", "工具执行失败",
+                            code="TOOL_EXECUTION_FAILED", message=str(exc), retryable=False)
+                    elapsed = int((now - started) * 1000)
+                    completed[key] = result, elapsed
+                    yield make_event(session, "tool_finished", id=key, tool_name=name, tool_display=display,
+                                     output=tool_result_renderer.render(result), result=result.public_payload(),
+                                     tool_exec_ms=elapsed)
+        finally:
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            session.clear_tool_running(run_id)
+
     def _start_tool_execution(
         self,
         session: AgentSession,
@@ -1360,6 +1401,7 @@ class AgentEngine:
                     attempt_id=attempt_id,
                 )
 
+                prepared = []
                 for _, tool_call in sorted(tool_calls.items()):
                     tool_name = tool_call["name"]
                     validation_error = tool_call.get("protocol_error")
@@ -1378,95 +1420,144 @@ class AgentEngine:
                         validation_error, display_note = str(exc), ""
                     tool_display = tool_display_service.resolve(tool_name, tool_input, note=display_note)
                     tool_block_id = tool_call["id"]
-                    session.mark_tool_running(run_id, tool_call_id=tool_block_id, tool_name=tool_name)
-                    yield make_event(
-                        session,
-                        "tool_started",
-                        id=tool_call["id"],
-                        tool_name=tool_name,
-                        tool_display=tool_display,
-                        input=tool_input,
-                        timeout_seconds=tool_input.get("timeout_seconds"),
-                    )
-                    visible_started_event = maybe_emit_visible_started()
-                    if visible_started_event is not None:
-                        yield visible_started_event
-                    tool_started_at = time.perf_counter()
-                    tool_output_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=128)
-                    execution_task = self._start_tool_execution(
-                        session,
-                        tool_name=tool_name,
-                        tool_input=tool_input,
-                        run_id=run_id,
-                        tool_call_id=tool_call["id"],
-                        output_event_queue=tool_output_queue,
-                        catalog_snapshot=visible_catalog,
-                        validation_error=validation_error,
-                    )
-                    session.set_tool_task(run_id, execution_task)
-                    tool_end: list[float] = []
+                    descriptor = visible_catalog.host_descriptors_by_name.get(tool_name, {})
+                    safe = (not validation_error and descriptor.get("kind") != "mcp"
+                            and "execution:parallel-read" in descriptor.get("tags", []))
+                    prepared.append((tool_block_id, tool_name, tool_input, tool_display, safe, validation_error, tool_call))
 
-                    def track_tool_end(_task, ended=tool_end):
-                        ended.append(time.perf_counter())
-
-                    execution_task.add_done_callback(track_tool_end)
-                    try:
-                        while True:
-                            if self._run_is_aborted(session, run_id):
-                                result = ToolExecutionResult.aborted()
-                                await self._cleanup_tool_execution(execution_task)
-                                yield make_event(
-                                    session,
-                                    "tool_finished",
-                                    id=tool_call["id"],
-                                    tool_name=tool_name,
-                                    output=tool_result_renderer.render(result),
-                                    result=result.public_payload(),
-                                )
-                                self._ensure_elapsed_block(
-                                    persisted_assistant_blocks,
-                                    int((time.perf_counter() - started_at) * 1000),
-                                    response_started_at_iso or started_at_iso,
-                                )
-                                await self._persist_assistant_round(
-                                    session,
-                                    turn_index=request_turn_index,
-                                    content=session.get_partial_content(run_id) or None,
-                                    blocks=persisted_assistant_blocks,
-                                    run_id=run_id,
-                                )
-                                async for event in self._emit_aborted(
-                                    session,
-                                    run_id=run_id,
-                                    started_at=started_at,
-                                    interrupt_point="tool_running",
-                                ):
-                                    yield event
-                                session.clear_tool_running(run_id)
-                                session.finish_run(run_id)
-                                return
+                completed = {}
+                for index, item in enumerate(prepared):
+                    tool_block_id, tool_name, tool_input, tool_display, safe, validation_error, tool_call = item
+                    if safe and tool_block_id not in completed:
+                        batch = []
+                        for candidate in prepared[index:index + 6]:
+                            if not candidate[4]:
+                                break
+                            batch.append(candidate[:4])
+                        if len(batch) > 1:
+                            visible_started_event = maybe_emit_visible_started()
+                            if visible_started_event is not None:
+                                yield visible_started_event
+                            batch_start = time.perf_counter()
+                            stream = self._parallel_reads(session, run_id, batch, visible_catalog, completed)
                             try:
-                                wait_task: asyncio.Task[None] | None = None
-                                abort_wait_task: asyncio.Task[None] | None = None
-                                output_wait_task: asyncio.Task[dict[str, Any]] | None = None
-                                try:
-                                    wait_task = asyncio.create_task(asyncio.sleep(self._TOOL_PROGRESS_INTERVAL_SECONDS))
-                                    abort_wait_task = asyncio.create_task(session.get_run(run_id).abort_event.wait()) if session.get_run(run_id) else None
-                                    output_wait_task = asyncio.create_task(tool_output_queue.get())
-                                    wait_set = {execution_task, wait_task, output_wait_task}
-                                    if abort_wait_task is not None:
-                                        wait_set.add(abort_wait_task)
-                                    done, _pending = await asyncio.wait(
-                                        wait_set,
-                                        timeout=self._remaining_runtime(session, run_id),
-                                        return_when=asyncio.FIRST_COMPLETED,
+                                async for event in stream:
+                                    yield event
+                            finally:
+                                await stream.aclose()
+                            tool_exec_ms += (time.perf_counter() - batch_start) * 1000
+                            try:
+                                await durable_io(history_store.update_attempt_telemetry, session.session_id, attempt_id,
+                                                 {"tool_exec_ms": round(tool_exec_ms, 2)})
+                            except Exception:
+                                logger.exception("Failed to persist batch timing for attempt %s", attempt_id)
+                    elapsed = None
+                    if tool_block_id in completed:
+                        result, elapsed = completed.pop(tool_block_id)
+                        tool_result_text = tool_result_renderer.render(result)
+                    else:
+                        session.mark_tool_running(run_id, tool_call_id=tool_block_id, tool_name=tool_name)
+                        yield make_event(
+                            session,
+                            "tool_started",
+                            id=tool_call["id"],
+                            tool_name=tool_name,
+                            tool_display=tool_display,
+                            input=tool_input,
+                            timeout_seconds=tool_input.get("timeout_seconds"),
+                        )
+                        visible_started_event = maybe_emit_visible_started()
+                        if visible_started_event is not None:
+                            yield visible_started_event
+                        tool_started_at = time.perf_counter()
+                        tool_output_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=128)
+                        execution_task = self._start_tool_execution(
+                            session,
+                            tool_name=tool_name,
+                            tool_input=tool_input,
+                            run_id=run_id,
+                            tool_call_id=tool_call["id"],
+                            output_event_queue=tool_output_queue,
+                            catalog_snapshot=visible_catalog,
+                            validation_error=validation_error,
+                        )
+                        session.set_tool_task(run_id, execution_task)
+                        tool_end: list[float] = []
+
+                        def track_tool_end(_task, ended=tool_end):
+                            ended.append(time.perf_counter())
+
+                        execution_task.add_done_callback(track_tool_end)
+                        try:
+                            while True:
+                                if self._run_is_aborted(session, run_id):
+                                    result = ToolExecutionResult.aborted()
+                                    await self._cleanup_tool_execution(execution_task)
+                                    yield make_event(
+                                        session,
+                                        "tool_finished",
+                                        id=tool_call["id"],
+                                        tool_name=tool_name,
+                                        output=tool_result_renderer.render(result),
+                                        result=result.public_payload(),
                                     )
-                                    if not done:
-                                        raise _RunTimedOut()
-                                    if execution_task in done:
-                                        result = execution_task.result()
-                                        while not tool_output_queue.empty():
-                                            output_event = tool_output_queue.get_nowait()
+                                    self._ensure_elapsed_block(
+                                        persisted_assistant_blocks,
+                                        int((time.perf_counter() - started_at) * 1000),
+                                        response_started_at_iso or started_at_iso,
+                                    )
+                                    await self._persist_assistant_round(
+                                        session,
+                                        turn_index=request_turn_index,
+                                        content=session.get_partial_content(run_id) or None,
+                                        blocks=persisted_assistant_blocks,
+                                        run_id=run_id,
+                                    )
+                                    async for event in self._emit_aborted(
+                                        session,
+                                        run_id=run_id,
+                                        started_at=started_at,
+                                        interrupt_point="tool_running",
+                                    ):
+                                        yield event
+                                    session.clear_tool_running(run_id)
+                                    session.finish_run(run_id)
+                                    return
+                                try:
+                                    wait_task: asyncio.Task[None] | None = None
+                                    abort_wait_task: asyncio.Task[None] | None = None
+                                    output_wait_task: asyncio.Task[dict[str, Any]] | None = None
+                                    try:
+                                        wait_task = asyncio.create_task(asyncio.sleep(self._TOOL_PROGRESS_INTERVAL_SECONDS))
+                                        abort_wait_task = asyncio.create_task(session.get_run(run_id).abort_event.wait()) if session.get_run(run_id) else None
+                                        output_wait_task = asyncio.create_task(tool_output_queue.get())
+                                        wait_set = {execution_task, wait_task, output_wait_task}
+                                        if abort_wait_task is not None:
+                                            wait_set.add(abort_wait_task)
+                                        done, _pending = await asyncio.wait(
+                                            wait_set,
+                                            timeout=self._remaining_runtime(session, run_id),
+                                            return_when=asyncio.FIRST_COMPLETED,
+                                        )
+                                        if not done:
+                                            raise _RunTimedOut()
+                                        if execution_task in done:
+                                            result = execution_task.result()
+                                            while not tool_output_queue.empty():
+                                                output_event = tool_output_queue.get_nowait()
+                                                yield make_event(
+                                                    session,
+                                                    "tool_output_delta",
+                                                    id=output_event["id"],
+                                                    tool_name=output_event["tool_name"],
+                                                    stream=output_event["stream"],
+                                                    text=output_event["text"],
+                                                    seq=output_event["seq"],
+                                                    timestamp=output_event["timestamp"],
+                                                )
+                                            break
+                                        if output_wait_task in done:
+                                            output_event = output_wait_task.result()
                                             yield make_event(
                                                 session,
                                                 "tool_output_delta",
@@ -1477,73 +1568,60 @@ class AgentEngine:
                                                 seq=output_event["seq"],
                                                 timestamp=output_event["timestamp"],
                                             )
-                                        break
-                                    if output_wait_task in done:
-                                        output_event = output_wait_task.result()
+                                            continue
+                                        if abort_wait_task is not None and abort_wait_task in done:
+                                            continue
                                         yield make_event(
                                             session,
-                                            "tool_output_delta",
-                                            id=output_event["id"],
-                                            tool_name=output_event["tool_name"],
-                                            stream=output_event["stream"],
-                                            text=output_event["text"],
-                                            seq=output_event["seq"],
-                                            timestamp=output_event["timestamp"],
+                                            "tool_progress",
+                                            id=tool_call["id"],
+                                            tool_name=tool_name,
+                                            tool_display=tool_display,
+                                            elapsed_ms=int((time.perf_counter() - tool_started_at) * 1000),
                                         )
-                                        continue
-                                    if abort_wait_task is not None and abort_wait_task in done:
-                                        continue
-                                    yield make_event(
-                                        session,
-                                        "tool_progress",
-                                        id=tool_call["id"],
-                                        tool_name=tool_name,
-                                        tool_display=tool_display,
-                                        elapsed_ms=int((time.perf_counter() - tool_started_at) * 1000),
-                                    )
-                                finally:
-                                    await self._cancel_wait_tasks(wait_task, abort_wait_task, output_wait_task)
-                            except asyncio.CancelledError:
-                                result = ToolExecutionResult.aborted()
-                                raise
-                    except (_RunAborted, _RunTimedOut):
-                        raise
-                    except Exception as exc:  # noqa: BLE001
-                        result = ToolExecutionResult.failure(
-                            "tool.execution",
-                            "工具执行失败",
-                            code="TOOL_EXECUTION_FAILED",
-                            message=str(exc),
-                            retryable=False,
-                            next_action="阅读错误信息，修正请求或先检查当前状态后再重试。",
+                                    finally:
+                                        await self._cancel_wait_tasks(wait_task, abort_wait_task, output_wait_task)
+                                except asyncio.CancelledError:
+                                    result = ToolExecutionResult.aborted()
+                                    raise
+                        except (_RunAborted, _RunTimedOut):
+                            raise
+                        except Exception as exc:  # noqa: BLE001
+                            result = ToolExecutionResult.failure(
+                                "tool.execution",
+                                "工具执行失败",
+                                code="TOOL_EXECUTION_FAILED",
+                                message=str(exc),
+                                retryable=False,
+                                next_action="阅读错误信息，修正请求或先检查当前状态后再重试。",
+                            )
+                        finally:
+                            if not execution_task.done():
+                                await self._cleanup_tool_execution(execution_task)
+                            session.clear_tool_running(run_id)
+                            session.set_tool_task(run_id, None)
+                            tool_exec_ms += ((tool_end[0] if tool_end else time.perf_counter()) - tool_started_at) * 1000
+                            try:
+                                await durable_io(history_store.update_attempt_telemetry, session.session_id, attempt_id,
+                                                 {"tool_exec_ms": round(tool_exec_ms, 2)})
+                            except Exception:
+                                logger.exception("Failed to persist tool timing for attempt %s", attempt_id)
+                        tool_result_text = tool_result_renderer.render(result)
+                        for runtime_event in result.runtime_events:
+                            event_type = runtime_event.get("type")
+                            event_payload = runtime_event.get("payload") or {}
+                            if event_type:
+                                yield make_event(session, str(event_type), **event_payload)
+                        yield make_event(
+                            session,
+                            "tool_finished",
+                            id=tool_call["id"],
+                            tool_name=tool_name,
+                            tool_display=tool_display,
+                            output=tool_result_text,
+                            result=result.public_payload(),
+                            tool_exec_ms=round(tool_exec_ms, 2),
                         )
-                    finally:
-                        if not execution_task.done():
-                            await self._cleanup_tool_execution(execution_task)
-                        session.clear_tool_running(run_id)
-                        session.set_tool_task(run_id, None)
-                        tool_exec_ms += ((tool_end[0] if tool_end else time.perf_counter()) - tool_started_at) * 1000
-                        try:
-                            await durable_io(history_store.update_attempt_telemetry, session.session_id, attempt_id,
-                                             {"tool_exec_ms": round(tool_exec_ms, 2)})
-                        except Exception:
-                            logger.exception("Failed to persist tool timing for attempt %s", attempt_id)
-                    tool_result_text = tool_result_renderer.render(result)
-                    for runtime_event in result.runtime_events:
-                        event_type = runtime_event.get("type")
-                        event_payload = runtime_event.get("payload") or {}
-                        if event_type:
-                            yield make_event(session, str(event_type), **event_payload)
-                    yield make_event(
-                        session,
-                        "tool_finished",
-                        id=tool_call["id"],
-                        tool_name=tool_name,
-                        tool_display=tool_display,
-                        output=tool_result_text,
-                        result=result.public_payload(),
-                        tool_exec_ms=round(tool_exec_ms, 2),
-                    )
                     if tool_name == "context_compact" and result.status == "success" and result.data.get("compacted"):
                         yield self._emit_context_event(session, ContextEventType.Compacted, result.data)
                     transient = tool_name in PRIVATE_READ_TOOLS and result.status == "success"
@@ -1566,7 +1644,7 @@ class AgentEngine:
                         private_results[tool_message["message_id"]] = (memory_binding, tool_result_text)
                     tool_message["run_id"] = run_id
                     tool_message["tool_status"] = result.status
-                    tool_message["tool_elapsed_ms"] = int((time.perf_counter() - tool_started_at) * 1000)
+                    tool_message["tool_elapsed_ms"] = elapsed if elapsed is not None else int((time.perf_counter() - tool_started_at) * 1000)
                     session.messages.append(tool_message)
                     await session_service.persist_async(session)
                     injected_messages = result.injected_messages

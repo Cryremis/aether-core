@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import ast
 import copy
+import threading
+from functools import cached_property, lru_cache
 import inspect
 import json
 import re
@@ -63,6 +65,25 @@ class ToolCatalogSnapshot:
     fingerprint: str
     schemas: tuple[dict[str, Any], ...]
     host_descriptors_by_name: Mapping[str, dict[str, Any]]
+
+    @cached_property
+    def functions(self):
+        return MappingProxyType({item["function"]["name"]: item["function"] for item in self.schemas})
+
+
+_tls_lock = threading.Lock()
+
+
+@lru_cache(maxsize=1)
+def _trusted_context():
+    return httpx.create_ssl_context()
+
+
+def _host_tls():
+    if not settings.http_client_ssl_verify:
+        return False
+    with _tls_lock:
+        return _trusted_context()
 
 
 def _is_absolute_url(value: str) -> bool:
@@ -457,17 +478,23 @@ class ToolService:
 
         self._registry.register(
             "sandbox_shell",
-            "在受限容器沙箱内执行命令，支持 bash 与 powershell。",
+            "在受限容器沙箱内执行命令。指定 yield_time_ms 可提前返回，传 job_id、cursor 续读或 cancel 停止，list_jobs=true 找回句柄。",
             {
                 "properties": {
+                    "job_id": {"type": "string", "minLength": 1},
+                    "yield_time_ms": {"type": "integer", "minimum": 0, "maximum": 20000},
+                    "cursor": {"type": "integer", "minimum": 0},
+                    "cancel": {"type": "boolean"},
+                    "list_jobs": {"type": "boolean", "const": True},
                     "command": {"type": "string"},
                     "shell": {"type": "string", "enum": ["powershell", "bash"]},
                     "timeout_seconds": {"type": "integer", "minimum": 1},
                 },
+                "oneOf": [{"required": ["command"]}, {"required": ["job_id"]}, {"required": ["list_jobs"]}],
                 "additionalProperties": False,
             },
             self._handle_sandbox_shell,
-            required=["command"],
+            required=[],
         )
         self._registry.register(
             "rebuild_runtime",
@@ -1376,7 +1403,8 @@ class ToolService:
             return ToolExecutionResult.failure("tool.forbidden", "工具不在当前授权范围", code="TOOL_NOT_ALLOWED", message=tool_name)
         schema = None
         if catalog_snapshot is not None:
-            schema = next((item["function"].get("parameters", {}) for item in catalog_snapshot.schemas if item["function"]["name"] == tool_name), None)
+            function = catalog_snapshot.functions.get(tool_name)
+            schema = function.get("parameters", {}) if function else None
             if schema is None and tool_name == "context_compact":
                 schema = self.get_context_compact_schema()["function"]["parameters"]
             if schema is None and tool_name in catalog_snapshot.host_descriptors_by_name:
@@ -1437,7 +1465,7 @@ class ToolService:
     ) -> ToolExecutionResult:
         """执行指定工具。"""
         descriptor = (catalog_snapshot.host_descriptors_by_name.get(tool_name) if catalog_snapshot else None)
-        if descriptor is None:
+        if descriptor is None and catalog_snapshot is None:
             descriptor = tool_catalog_service.snapshot(session).descriptors_by_name.get(tool_name)
         host_declares_timeout = bool(descriptor and "timeout_seconds" in (descriptor.get("input_schema") or {}).get("properties", {}))
         timeout_arguments = dict(arguments)
@@ -1516,6 +1544,11 @@ class ToolService:
                     run_id=run_id,
                 )
             if tool_name == "sandbox_shell":
+                from app.services.shell_jobs import shell_jobs, failure
+                if "job_id" in arguments or arguments.get("list_jobs") or "yield_time_ms" in arguments:
+                    return await shell_jobs.handle(session, arguments)
+                if "command" not in arguments or "cancel" in arguments or "cursor" in arguments:
+                    return failure("JOB_ARGUMENTS", "启动时传 command，续读或取消时传 job_id")
                 return await self._handle_sandbox_shell(
                     session,
                     arguments,
@@ -1525,6 +1558,8 @@ class ToolService:
                 )
             if tool_name == "rebuild_runtime":
                 return await self._handle_rebuild_runtime(session, arguments)
+            if tool_name == "discover_tools":
+                return await handler(session, arguments, catalog=catalog_snapshot)
             return await handler(session, arguments)
 
         # 处理动态工具
@@ -1596,12 +1631,14 @@ class ToolService:
                     f"MCP 工具 {tool_name} 执行完成",
                     payload,
                 )
-            return await self._invoke_host_tool(
-                session,
-                descriptor,
-                business_arguments,
-                timeout_seconds=timeout_seconds,
-            )
+            from app.services.resource_guard import resource_guard
+            async with resource_guard(session, descriptor, business_arguments):
+                return await self._invoke_host_tool(
+                    session,
+                    descriptor,
+                    business_arguments,
+                    timeout_seconds=timeout_seconds,
+                )
 
         raise RuntimeError(f"未知工具: {tool_name}")
 
@@ -1710,7 +1747,7 @@ class ToolService:
             timeout=timeout_seconds
             if timeout_seconds is not None
             else settings.host_tool_timeout_seconds,
-            verify=settings.http_client_ssl_verify,
+            verify=await asyncio.to_thread(_host_tls),
         ) as client:
             response = await client.request(
                 method=descriptor.get("method", "POST"),
