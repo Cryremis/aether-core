@@ -233,6 +233,7 @@ class AgentRunService:
         session: AgentSession,
         message: str,
         *,
+        attached_files: list[str] | None = None,
         replace_last_user_message: bool = False,
         client_message_id: str | None = None,
         reasoning_effort: str | None = None,
@@ -272,6 +273,8 @@ class AgentRunService:
                                   client_message_id=client_message_id, reasoning_effort=reasoning_effort,
                                   visible_user_message=visible_user_message, user_message_kind=user_message_kind,
                                   emit_started=emit_started)
+                    if attached_files:
+                        inputs["attached_files"] = attached_files
                     # 无回调且会话内容未变化时直接引用已提交快照。数据库在入队事务内再次核验版本。
                     revision = None
                     if (not any((before_admission, on_admitted, on_admitted_async, register_child))
@@ -331,6 +334,7 @@ class AgentRunService:
                     reasoning_effort=reasoning_effort,
                     visible_user_message=visible_user_message,
                     user_message_kind=user_message_kind,
+                    **({"attached_files": attached_files} if attached_files else {}),
                     emit_started=emit_started,
                 ),
                 label="agent_runs",
@@ -785,6 +789,7 @@ class AgentRunService:
         session: AgentSession,
         message: str,
         *,
+        attached_files: list[str] | None = None,
         replace_last_user_message: bool = False,
         client_message_id: str | None = None,
         reasoning_effort: str | None = None,
@@ -807,6 +812,7 @@ class AgentRunService:
                 reasoning_effort=reasoning_effort,
                 visible_user_message=visible_user_message,
                 user_message_kind=user_message_kind,
+                **({"attached_files": attached_files} if attached_files else {}),
                 **({"resume_checkpoint": resume_checkpoint, "persist_user_message": False}
                    if resume_checkpoint else {}),
             ):

@@ -23,6 +23,7 @@ docs/
 !/docs/context-runtime-audit.md
 !/docs/context-compaction.md
 !/docs/conversation-timeline.md
+!/docs/chat-media.md
 !/docs/personal-memory.md
 !/docs/infrastructure-recovery.md
 !/docs/agent-runtime-scaling.md

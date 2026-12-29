@@ -50,6 +50,12 @@ class TokenService:
             timedelta(minutes=settings.auth_embed_token_expire_minutes),
         )
 
+    def create_file_token(self, session_id: str, file_id: str) -> tuple[str, int]:
+        return self._create_token(
+            {"kind": "file", "session_id": session_id, "file_id": file_id},
+            timedelta(minutes=30),
+        )
+
     def decode_token(self, token: str) -> dict[str, Any]:
         algorithm = self._resolved_algorithm()
         try:

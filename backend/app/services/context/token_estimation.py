@@ -99,7 +99,7 @@ class TokenEstimator:
             text = block.get("text", "")
             return self.rough_token_count(text)
         
-        if block_type in ("image", "document"):
+        if block_type in ("image", "image_url", "input_image", "document"):
             return self.config.image_token_estimate
         
         if block_type == "tool_use":

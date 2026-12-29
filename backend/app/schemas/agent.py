@@ -9,6 +9,7 @@ class AgentChatRequest(BaseModel):
     """Agent 对话请求。"""
 
     message: str
+    file_ids: list[str] = Field(default_factory=list, max_length=24)
     session_id: str | None = None
     allow_network: bool | None = None
     run_id: str | None = None
@@ -52,6 +53,7 @@ class AgentEvent(BaseModel):
         "replay_expired",
         "artifact_created",
         "files_snapshot",
+        "media_notice",
         "runtime_created",
         "runtime_recreated",
         "skill_injected",

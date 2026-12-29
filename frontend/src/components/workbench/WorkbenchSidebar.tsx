@@ -36,6 +36,7 @@ type WorkbenchSidebarProps = {
   onSidebarResizeStart: (event: ReactPointerEvent<HTMLDivElement>) => void;
   getDownloadUrl: (fileId: string) => string;
   onPreviewFile: (file: FileItem) => void;
+  onAttach?: (file: FileItem) => void;
 };
 
 function formatFileSize(size: number) {
@@ -84,6 +85,7 @@ export function WorkbenchSidebar({
   onSidebarResizeStart,
   getDownloadUrl,
   onPreviewFile,
+  onAttach,
 }: WorkbenchSidebarProps) {
   const { language, t } = useAppPreferences();
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
@@ -187,6 +189,7 @@ export function WorkbenchSidebar({
                         <p>{formatFileSize(item.size)} · {formatModifiedAt(item.modified_at ?? item.created_at, language, t("workbench.sidebar.unknownTime"))}</p>
                       </div>
                       <div className="resource-actions">
+                        {onAttach && item.file_id.startsWith("work:") && <button type="button" className="download-btn" onClick={() => onAttach(item)} title="添加到消息"><Icons.Plus /></button>}
                         <button type="button" className="download-btn" onClick={() => onPreviewFile(item)} title={t("workbench.sidebar.preview")}><Icons.Eye /></button>
                         <a className="download-btn" href={getDownloadUrl(item.file_id)} target="_blank" rel="noreferrer" title={t("workbench.sidebar.download")}><Icons.Download /></a>
                       </div>

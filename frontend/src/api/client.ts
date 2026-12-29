@@ -466,7 +466,7 @@ export type TranscriptChatMessage =
       eventType: "runtime_created" | "runtime_recreated" | "context_compacted" | "context_recovered" | "context_warning" | "context_blocked";
       timestamp?: string | null;
     }
-  | { id: string; role: "user"; content: string; timestamp?: string | null }
+  | { id: string; role: "user"; content: string; attached_files?: string[]; timestamp?: string | null }
   | {
       id: string;
       role: "elicitation_response";
@@ -543,7 +543,7 @@ export type SubagentRunSummary = {
 };
 
 export type CommittedChatMessage =
-  | { id: string; role: "user"; content: string; timestamp?: string | null }
+  | { id: string; role: "user"; content: string; attached_files?: string[]; timestamp?: string | null }
   | {
       id: string;
       role: "elicitation_response";
@@ -1909,6 +1909,18 @@ export async function uploadFile(sessionId: string, file: File) {
   return response.json();
 }
 
+export async function getFileLink(sessionId: string, fileId: string, signal: AbortSignal) {
+  const path = `/agent/files/${encodeURIComponent(fileId)}`;
+  const query = `session_id=${encodeURIComponent(sessionId)}`;
+  const response = await apiFetch(`${path}/link?${query}`, { signal });
+  if (!response.ok) throw new Error(await readErrorMessage(response, "文件不可用"));
+  const { data } = await response.json();
+  return {
+    url: `${API_BASE}${path}/download?${query}&ticket=${encodeURIComponent(data.ticket)}`,
+    expires: data.expires_in as number,
+  };
+}
+
 export function getDownloadUrl(sessionId: string, fileId: string) {
   const token = encodeURIComponent(getAccessToken());
   return `${API_BASE}/agent/files/${fileId}/download?session_id=${encodeURIComponent(sessionId)}&access_token=${token}`;
@@ -2150,7 +2162,7 @@ export async function streamChat(
   allowNetwork: boolean,
   onEvent: (event: Record<string, unknown>) => void,
   abortSignal?: AbortSignal,
-  options?: { replaceLastUserMessage?: boolean; clientMessageId?: string; reasoningEffort?: string | null; disabledCapabilityIds?: string[] },
+  options?: { fileIds?: string[]; replaceLastUserMessage?: boolean; clientMessageId?: string; reasoningEffort?: string | null; disabledCapabilityIds?: string[] },
 ) {
   return streamSse(
     "/agent/chat",
@@ -2159,6 +2171,7 @@ export async function streamChat(
       message,
       allow_network: allowNetwork,
       replace_last_user_message: Boolean(options?.replaceLastUserMessage),
+      file_ids: options?.fileIds ?? [],
       client_message_id: options?.clientMessageId ?? null,
       reasoning_effort: options?.reasoningEffort ?? null,
       disabled_capability_ids: options?.disabledCapabilityIds ?? [],

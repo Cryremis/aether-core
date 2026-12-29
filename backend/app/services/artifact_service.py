@@ -31,6 +31,14 @@ class ArtifactService:
         relative_path = str(target_path.relative_to(session.workspace.root)).replace("\\", "/")
         return self._register_path(session, file_id=self._encode_work_file_id(relative_path), name=target_path.name, target_path=target_path)
 
+    def create_image_artifact(self, session: AgentSession, name: str, data: bytes) -> FileRecord:
+        assert session.workspace is not None
+        path = sandbox_manager.ensure_within_workspace(session.workspace, session.workspace.work_dir / self._safe_filename(name))
+        with path.open("xb") as output:
+            output.write(data)
+        file_id = self._encode_work_file_id(path.relative_to(session.workspace.root).as_posix())
+        return self._register_path(session, file_id=file_id, name=path.name, target_path=path)
+
     def sync_work_directory(self, session: AgentSession) -> list[FileRecord]:
         assert session.workspace is not None
         known_paths = {item["relative_path"] for item in session.artifacts}

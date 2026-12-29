@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 
-import type { QueuedMessage } from "../../pages/workbench/types";
+import type { DraftAttachment, QueuedMessage } from "../../pages/workbench/types";
 import { parseWorkbenchCommand, workbenchCommands, type CommandAvailability, type WorkbenchCommand } from "../../pages/workbench/commands";
 import type { SubagentRunSummary } from "../../api/client";
+import { DraftFile } from "./ChatMedia";
 import { SubagentPopover } from "./SubagentPopover";
 import { WorkbenchIcons as Icons } from "./WorkbenchIcons";
 
@@ -35,7 +36,11 @@ type ComposerProps = {
   commandAvailability?: CommandAvailability;
   onStop: () => void;
   onRemoveQueued: (id: string) => void;
-  onUpload: (file: File) => void;
+  onUpload: (files: File[]) => void;
+  draftFiles?: DraftAttachment[];
+  sessionId?: string;
+  onRemoveFile?: (index: number) => void;
+  uploading?: boolean;
 };
 
 function QueuedMessagesDock({ messages, onRemove }: { messages: QueuedMessage[]; onRemove: (id: string) => void }) {
@@ -45,7 +50,7 @@ function QueuedMessagesDock({ messages, onRemove }: { messages: QueuedMessage[];
       <span className="queued-messages-dock__count">{messages.length} 条消息已排队</span>
       {messages.map((msg) => (
         <div key={msg.id} className="queued-message-item">
-          <span className="queued-message-item__content">{msg.content}</span>
+          <span className="queued-message-item__content">{msg.content}{msg.files?.length ? " · " + msg.files.length + " 个附件" : ""}</span>
           <button type="button" className="queued-message-item__remove" onClick={() => onRemove(msg.id)}>
             <Icons.Close />
           </button>
@@ -85,6 +90,10 @@ export function Composer({
   onStop,
   onRemoveQueued,
   onUpload,
+  draftFiles = [],
+  sessionId = "",
+  onRemoveFile,
+  uploading = false,
 }: ComposerProps) {
   const [input, setInput] = useState("");
   const [menuDismissed, setMenuDismissed] = useState(false);
@@ -114,7 +123,7 @@ export function Composer({
   const matches = onCommand && !menuDismissed && /^\/[a-z]*$/i.test(trimmed)
     ? workbenchCommands.filter(({ name }) => `/${name}`.startsWith(trimmed.toLowerCase()))
     : [];
-  const canSend = !!trimmed && trimmed !== "/" && (!disabled || !!typedCommand);
+  const canSend = !uploading && (!!trimmed || draftFiles.length > 0) && trimmed !== "/" && (!disabled || !!typedCommand);
 
   const updateInput = (text: string) => {
     setInput(text);
@@ -141,7 +150,7 @@ export function Composer({
       return;
     }
     if (!canSend) return;
-    const submitted = trimmed;
+    const submitted = trimmed || "请查看附件。";
     updateInput("");
     void Promise.resolve(onSend(submitted)).then((accepted) => {
       if (accepted === false) setInput((current) => current ? `${submitted}\n\n${current}` : submitted);
@@ -150,7 +159,8 @@ export function Composer({
   };
 
   const handleFiles = (files: FileList | File[]) => {
-    Array.from(files).forEach((f) => onUpload(f));
+    onUpload(Array.from(files));
+    textareaRef.current?.focus();
   };
 
   const workboardAllDone = workboardCount > 0 && workboardCompleted === workboardCount;
@@ -175,6 +185,10 @@ export function Composer({
             ))}
           </div>
         )}
+        {!readOnlySubagentView && draftFiles.length > 0 && <div className="draft-files">
+          {draftFiles.map((file, index) => <DraftFile key={file.name + index} sessionId={sessionId} file={file} disabled={uploading} onRemove={() => onRemoveFile?.(index)} />)}
+          {uploading && <span role="status"><Icons.Loader /> 上传中</span>}
+        </div>}
         {commandError && <div className="composer-command-error" role="status">{commandError}</div>}
         {readOnlySubagentView ? (
           <div className="composer-readonly">子代理会话为只读，请在主会话继续对话。</div>
@@ -184,6 +198,12 @@ export function Composer({
             className="composer-input"
             value={input}
             onChange={(e) => updateInput(e.target.value)}
+            onPaste={(event) => {
+              if (!uploading && event.clipboardData.files.length) {
+                event.preventDefault();
+                handleFiles(event.clipboardData.files);
+              }
+            }}
             onKeyDown={(e) => {
               if (e.nativeEvent.isComposing) return;
               if (matches.length > 0 && ["ArrowDown", "ArrowUp", "Escape"].includes(e.key)) {
@@ -207,7 +227,7 @@ export function Composer({
                 else handleSend();
               }
             }}
-            placeholder={busy ? "消息将排队，输入 / 可查看指令" : "输入消息，或输入 / 查看指令"}
+            placeholder={busy ? "消息将排队，输入 / 可查看指令" : "输入消息、粘贴图片，或输入 / 查看指令"}
             rows={1}
           />
         )}
@@ -219,9 +239,10 @@ export function Composer({
               </button>
             ) : (
               <>
-                <label className="icon-button attach-btn" title="上传文件">
+                <label className="icon-button attach-btn" title="添加图片或文件">
                   <input
                     type="file"
+                    disabled={uploading}
                     multiple
                     onChange={(e) => {
                       if (e.target.files && e.target.files.length > 0) handleFiles(e.target.files);

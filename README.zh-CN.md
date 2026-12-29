@@ -41,7 +41,7 @@ AetherCore 是一个 Agent-as-a-Service 平台，把共享 Agent Runtime、嵌�
 
 - 流式的连续长上下文对话
 - 主动向用户提问并提供选项
-- 文件上传、下载
+- [图片粘贴、模型读图和生图、视频预览、文件下载](docs/chat-media.md)
 - 计划列表
 - 技能上传与使用
 - 沙箱命令执行

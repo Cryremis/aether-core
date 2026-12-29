@@ -184,6 +184,14 @@ async def chat(request: AgentChatRequest, auth: AuthContext = Depends(get_auth_c
     if request.run_id:
         return _run_stream(session, request.run_id, 0)
 
+    attached_files = []
+    if request.file_ids:
+        from app.services.chat_media import attachment_paths
+        try:
+            attached_files = await durable_io(attachment_paths, session, request.file_ids)
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="附件不存在或不可访问，请重新选择") from exc
+
     def apply_capabilities():
         session.disabled_capability_ids = list(dict.fromkeys(request.disabled_capability_ids))[:512]
         if request.allow_network is not None:
@@ -192,6 +200,7 @@ async def chat(request: AgentChatRequest, auth: AuthContext = Depends(get_auth_c
     try:
         run_id = await agent_run_service.start_chat_run(
             session, request.message, replace_last_user_message=request.replace_last_user_message,
+            **({"attached_files": attached_files} if attached_files else {}),
             client_message_id=request.client_message_id, reasoning_effort=request.reasoning_effort,
             emit_started=True, before_admission=apply_capabilities,
         )

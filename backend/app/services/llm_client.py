@@ -165,9 +165,13 @@ class LlmClient:
                 raise ValueError(f"extra_body.{key} 与生效采样参数冲突，请迁移到标准采样配置")
         payload.update({key: value for key, value in config.extra_body.items()
                         if key not in {"max_tokens", "max_completion_tokens", "max_output_tokens"}})
-        payload["messages"] = [{key: value for key, value in message.items() if key != "provider_payload"}
+        payload["messages"] = [{key: value for key, value in message.items() if key not in {"provider_payload", "_images", "_image_refs"}}
                                for message in messages]
         if config.api_format == "openai-compatible":
+            for source, target in zip(messages, payload["messages"]):
+                if source.get("_images") and source.get("role") == "user":
+                    from app.services.chat_media import image_blocks
+                    target["content"] = image_blocks(config.api_format, source["content"], source["_images"])
             supported = deployment.get("supported_parameters")
             can_request_usage = supported is None or "stream_usage" in supported or "stream_options" in supported
             if not can_request_usage:
@@ -220,7 +224,16 @@ class LlmClient:
         if config.api_format == "openai-compatible":
             tokens = estimator.estimate_messages_tokens(request["messages"])
         else:
-            tokens = int(estimator.rough_token_count(json.dumps(request.get("input", request.get("messages", [])), ensure_ascii=False)) * estimator.config.padding_factor)
+            # 图片按视觉 token 计费，不能把 base64 当作提示词。
+            units = []
+            image_tokens = 0
+            for item in request.get("input", request.get("messages", [])):
+                if isinstance(item, dict) and item.get("role") == "user" and isinstance(item.get("content"), list):
+                    parts = [part for part in item["content"] if part.get("type") not in {"image", "input_image"}]
+                    image_tokens += (len(item["content"]) - len(parts)) * estimator.config.image_token_estimate
+                    item = {**item, "content": parts}
+                units.append(item)
+            tokens = int((estimator.rough_token_count(json.dumps(units, ensure_ascii=False)) + image_tokens) * estimator.config.padding_factor)
         tokens += estimator.estimate_tools_tokens(request.get("tools"))
         for key in ("system", "instructions", "response_format", "text"):
             if request.get(key):
@@ -229,7 +242,15 @@ class LlmClient:
 
     def compile_request(self, config, messages, tools, *, stream=True, reasoning_effort=None) -> tuple[dict, int]:
         request = self._payload(config, messages, tools or [], stream=stream, reasoning_effort=reasoning_effort, check_budget=False)
-        return request, self.estimate_payload_tokens(config, request)
+        estimate = self.estimate_payload_tokens(config, request)
+        refs = sum(len(message.get("_image_refs", [])) for message in messages if "_images" not in message)
+        from app.services.context.model_profile import deployment_profile
+        if refs and deployment_profile(config).get("vision") is not False:
+            from app.services.chat_media import MAX_IMAGES
+            from app.services.context.token_estimation import TokenEstimationConfig
+            budget = TokenEstimationConfig()
+            estimate += int(min(refs, MAX_IMAGES) * budget.image_token_estimate * budget.padding_factor)
+        return request, estimate
 
     def output_limit(self, config: RuntimeLlmConfig) -> int:
         from app.services.context.model_profile import deployment_profile
@@ -346,7 +367,7 @@ class LlmClient:
                         for block in message.get("content", []) if isinstance(block, dict))
             unit = "native_blocks"
         tools = request.get("tools") or []
-        names = [(tool.get("function") or {}).get("name") if config.api_format == "openai-compatible" else tool.get("name") for tool in tools]
+        names = [(tool.get("function") or {}).get("name") if config.api_format == "openai-compatible" else tool.get("name", tool.get("type")) for tool in tools]
         return {"reasoning_count": count, "unit": unit, "tool_names": names}
 
     def describe_parameters(self, config, request: dict[str, Any], *, reasoning_effort=None) -> dict[str, Any]:

@@ -41,7 +41,7 @@ Whether you only want a chat surface or need a full AI Agent workbench, AetherCo
 
 - Streaming long-context conversations
 - Asking follow-up questions proactively and presenting options to users
-- File upload and download
+- [Image attachments, vision and image generation, media previews, and file downloads](docs/chat-media.md)
 - Planning lists
 - Skill upload and usage
 - Sandboxed command execution

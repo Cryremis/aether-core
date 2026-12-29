@@ -1,4 +1,6 @@
-import { memo, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { FileReference, workspacePath } from "../../components/workbench/ChatMedia";
 import { marked, Marked } from "marked";
 import hljs from "highlight.js/lib/core";
 import bash from "highlight.js/lib/languages/bash";
@@ -50,6 +52,49 @@ type MarkdownPart = { type: "html"; content: string } | { type: "code"; code: st
 
 // 注入正文只读展示，禁止加载远端图片或执行内嵌 HTML。
 const literal = (text: string) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+// 模型文本不可信，只让解析器插入占位符。文件权限和地址由工作台解析。
+function renderLink(href: string, label: string, inline: boolean) {
+    const escape = (text: string) => literal(text).replace(/"/g, "&quot;");
+    if (/^https?:\/\//i.test(href) || /^mailto:/i.test(href)) {
+        return `<a href="${escape(href)}" target="_blank" rel="noopener noreferrer">${literal(label || href)}</a>`;
+    }
+    const path = workspacePath(href);
+    if (!path) return literal(label || href);
+    return `<span data-media-path="${escape(path)}" data-label="${escape(label)}" data-inline="${inline}"></span>`;
+}
+
+const chatMarkdown = new Marked({ gfm: true, breaks: true, renderer: {
+    html: token => literal(token.text),
+    image: token => renderLink(token.href, token.text, true),
+    link: token => renderLink(token.href, token.text, false),
+} });
+
+function MarkdownHtml({ content }: { content: string }) {
+    const root = useRef<HTMLDivElement>(null);
+    const html = useMemo(() => ({ __html: content }), [content]);
+    const [slots, setSlots] = useState<HTMLElement[]>([]);
+    useLayoutEffect(() => {
+        if (!root.current || (!slots.length && !content.includes("data-media-path="))) return;
+        // 流式正文追加时复用已挂载的媒体节点，避免每个 token 都重新签发链接和加载图片。
+        const next = Array.from(root.current.querySelectorAll<HTMLElement>("[data-media-path]"), (slot, i) => {
+            const old = slots[i];
+            if (old && old !== slot && old.dataset.mediaPath === slot.dataset.mediaPath
+                && old.dataset.label === slot.dataset.label && old.dataset.inline === slot.dataset.inline) {
+                slot.replaceWith(old);
+                return old;
+            }
+            return slot;
+        });
+        if (next.length !== slots.length || next.some((slot, i) => slots[i] !== slot)) setSlots(next);
+    }, [content, slots]);
+    return <>
+        <div ref={root} dangerouslySetInnerHTML={html} />
+        {slots.map((slot, i) => createPortal(
+            <FileReference path={slot.dataset.mediaPath!} label={slot.dataset.label} inline={slot.dataset.inline === "true"} />, slot, String(i),
+        ))}
+    </>;
+}
+
 const noticeMarkdown = new Marked({ gfm: true, breaks: true, renderer: {
     html: token => literal(token.text),
     image: token => literal(token.raw),
@@ -97,7 +142,7 @@ function parseMarkdownWithCodeBlocks(text: string): MarkdownPart[] {
     while ((match = codeBlockRegex.exec(safeText)) !== null) {
         if (match.index > lastIndex) {
             const htmlPart = safeText.slice(lastIndex, match.index);
-            parts.push({ type: "html", content: marked.parse(htmlPart) as string });
+            parts.push({ type: "html", content: chatMarkdown.parse(htmlPart) as string });
         }
         const language = (match[1] || "plaintext").trim();
         const code = match[2] || "";
@@ -116,12 +161,12 @@ function parseMarkdownWithCodeBlocks(text: string): MarkdownPart[] {
             const lineCount = code.split("\n").length;
             parts.push({ type: "code", code, language, lineCount, key: `code-block-${codeBlockIndex}`, streaming: true });
         } else {
-            parts.push({ type: "html", content: marked.parse(remaining) as string });
+            parts.push({ type: "html", content: chatMarkdown.parse(remaining) as string });
         }
     }
 
     if (parts.length === 0 && safeText.trim()) {
-        parts.push({ type: "html", content: marked.parse(safeText) as string });
+        parts.push({ type: "html", content: chatMarkdown.parse(safeText) as string });
     }
 
     return parts;
@@ -206,7 +251,7 @@ const MarkdownParts = memo(function MarkdownParts({ content }: { content: string
     const parts = useMemo(() => parseMarkdownWithCodeBlocks(content), [content]);
     return parts.map((part, index) => part.type === "code"
         ? <CodeBlock key={part.key} code={part.code} language={part.language} lineCount={part.lineCount} streaming={part.streaming} />
-        : <div key={`html-${index}`} dangerouslySetInnerHTML={{ __html: part.content }} />);
+        : <MarkdownHtml key={`html-${index}`} content={part.content} />);
 });
 
 export const MemoizedMarkdown = memo(function MemoizedMarkdown({ content = "", streaming = false }: { content?: string; streaming?: boolean }) {
