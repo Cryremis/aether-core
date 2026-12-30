@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AetherCore · Agent 对照实验</title>
+  <style>/*STYLES*/</style>
+</head>
+<body>
+  <header>
+    <div class="wrap between">
+      <div class="brand"><svg aria-hidden="true" width="30" height="30" viewBox="0 0 32 32"><rect width="32" height="32" rx="9" fill="#2045ac"/><path d="M8 22v-6m8 6V8m8 14V12" fill="none" stroke="white" stroke-width="4" stroke-linecap="round"/></svg>AetherCore <span>评测实验室</span></div>
+      <div class="actions"><span id="date"></span><button id="save"><svg width="16" height="16" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" fill="none"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>导出数据</button></div>
+    </div>
+  </header>
+  <main class="wrap">
+    <a href="index.html" style="display:block;margin:18px 0;padding:16px 20px;background:#133c43;color:white;border-radius:10px;text-decoration:none;font-weight:600">这是历史实验。查看最新报告 → τ² 公开原题、三方对比与 AetherCore 消融</a>
+    <div class="intro">
+      <div class="between"><h1>同一模型下的 Agent 表现</h1><span class="model" id="model"></span></div>
+      <div id="scope"></div>
+    </div>
+    <div id="empty" hidden>没有完整配对。请查看导出明细中的运行状态。</div>
+    <div id="content">
+      <div id="overview"></div>
+      <div id="insight"></div>
+      <section id="rounds" hidden>
+        <div class="between">
+          <div><h2>换一轮，结果会变吗？</h2><p>每轮使用完全相同的题目。折线连接同一系统各轮的通过率。</p></div>
+          <button id="showMixed">只看有波动的题 ↓</button>
+        </div>
+        <div id="roundchart"></div>
+      </section>
+      <section id="matrix">
+        <div class="between">
+          <div><h2>逐题对比</h2><p id="hint"></p></div>
+          <div class="actions"><select id="filter" aria-label="筛选题目"></select><select id="rep" aria-label="选择轮次"></select></div>
+        </div>
+        <div id="metrics" class="tabs" aria-label="对比指标"></div>
+        <div id="columns"></div>
+        <div id="tasks"></div>
+        <button id="more"></button>
+      </section>
+      <section id="uncertainty">
+        <div class="between">
+          <div><h2>换一批类似题，领先者可能变吗？</h2><p id="baseline"></p></div>
+          <div class="key"><i></i>均值差与 95% 区间</div>
+        </div>
+        <div id="forest"></div>
+        <details>
+          <summary>这些区间能说明什么？</summary>
+          <div id="inference"></div>
+          <p>每次按任务组整体重采样，保留三个系统的同题、同轮关系。使用固定种子做 10,000 次配对自举，取均值差的 2.5% 和 97.5% 分位。成功率另做双侧配对符号翻转检验，并对主对照的多个比较做 Holm 校正。耗时和用量分析为探索性。</p>
+          <p>区间跨零时，正反两种方向都与本批数据相容。区间仅反映所选任务组的变化，没有覆盖换模型、改配置、机器负载和其他日期的变化。若组间差异完全相同，无法据此估计波动范围。样本量小，不能据此认定等效或给出普遍排名。</p>
+        </details>
+      </section>
+      <section id="repeat">
+        <h2>同题复跑的一致性</h2>
+        <p>每个色块代表一道题。将同一题的不同轮次放在一起，观察哪些任务时好时坏。</p>
+        <div id="stability"></div>
+      </section>
+      <section>
+        <div class="between">
+          <h2>时间与用量花在哪里？</h2>
+          <div class="tabs" id="cohort">
+            <button aria-pressed="true" data-shared="no">全部配对</button>
+            <button aria-pressed="false" data-shared="yes">仅三方均通过</button>
+          </div>
+        </div>
+        <p id="costIntro"></p>
+        <div id="resources"></div>
+        <details><summary>查看分项检查与用量明细</summary><div id="numbers" class="scroll"></div></details>
+      </section>
+      <section id="terminal" hidden>
+        <h2>Terminal-Bench 4.0 · 单题试点</h2>
+        <p>session-window-debug 使用独立 Docker 判分器。子测试进度只作诊断，官方任务奖励单列。这道题没有计入上方汇总。</p>
+        <div id="harbor"></div>
+      </section>
+    </div>
+    <section class="method">
+      <h2>实验边界与复核</h2>
+      <p id="protocol"></p><p id="missing"></p>
+      <p>主分严格检查工具读取、终态、禁止写入、必要的故障复查和答复格式。宽松复核仅放开零售题英文逗号两侧的空白。试点的宽松规则为事后补充。所有原始分数都保留在导出数据中。</p>
+      <p>AetherCore 在隔离运行时中接入测试宿主，关闭模型摘要和重试。Claude Code 和 DeepSeek Harness 使用无界面命令行与 MCP。三者共用一个受限读写工具和 Responses 网关，保留原生提示与决策循环，关闭思考，每请求最多输出 2,048 Token。时延包含冷启动、工具、网络、协议转换和进程退出。</p>
+      <p>业务题为合成数据。长文本和用户更正都在单条输入中，不能验证真实多轮交互、上下文压缩、跨会话记忆或生产权限。<a href="https://github.com/sierra-research/tau2-bench">τ²-bench 零售 24</a> 简化了身份核验与用户交互，<a href="https://github.com/eval-sys/mcpmark">MCPMark 文件去重</a> 使用批量工具和原版文件验证器。改编分数不能直接与公开榜单比较。</p>
+      <p id="versions"></p>
+    </section>
+    <footer>AETHERCORE　/　AGENT EVALUATION　　·　　本地离线报告</footer>
+  </main>
+  <script>
+    const D = /*RESULTS*/null
+    /*SCRIPT*/
+  </script>
+</body>
+</html>

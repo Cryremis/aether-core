@@ -1,0 +1,19 @@
+{"agents": ["aether", "claude", "dsh"], "repeats": 6, "offline": true, "case": "preview1"}
+{"agent": "dsh", "rep": 0, "lead": 5.739, "first": 0.103, "warm": 0.0611, "intervals": [0.103, 0.0611, 0.0667, 0.0536], "elapsed": 6.242}
+{"agent": "claude", "rep": 0, "lead": 5.403, "first": 0.0684, "warm": 0.0508, "intervals": [0.0684, 0.0439, 0.0508, 0.0521], "elapsed": 6.725}
+{"agent": "aether", "rep": 0, "lead": 5.631, "first": 0.1298, "warm": 0.1596, "intervals": [0.1298, 0.0998, 0.1832, 0.1596], "elapsed": 6.51}
+{"agent": "dsh", "rep": 1, "lead": 8.399, "first": 0.1056, "warm": 0.0704, "intervals": [0.1056, 0.0757, 0.0654, 0.0704], "elapsed": 8.95}
+{"agent": "aether", "rep": 1, "lead": 2.155, "first": 0.0823, "warm": 0.0781, "intervals": [0.0823, 0.0959, 0.0781, 0.0715], "elapsed": 2.657}
+{"agent": "claude", "rep": 1, "lead": 6.925, "first": 0.0674, "warm": 0.0418, "intervals": [0.0674, 0.0521, 0.0399, 0.0418], "elapsed": 7.881}
+{"agent": "dsh", "rep": 2, "lead": 8.191, "first": 0.1139, "warm": 0.0765, "intervals": [0.1139, 0.0556, 0.0916, 0.0765], "elapsed": 8.688}
+{"agent": "claude", "rep": 2, "lead": 2.876, "first": 0.071, "warm": 0.0535, "intervals": [0.071, 0.0328, 0.0625, 0.0535], "elapsed": 5.158}
+{"agent": "aether", "rep": 2, "lead": 1.851, "first": 0.1018, "warm": 0.0937, "intervals": [0.1018, 0.0951, 0.0819, 0.0937], "elapsed": 2.378}
+{"agent": "dsh", "rep": 3, "lead": 4.319, "first": 0.1032, "warm": 0.0662, "intervals": [0.1032, 0.0718, 0.0662, 0.0609], "elapsed": 4.776}
+{"agent": "aether", "rep": 3, "lead": 2.147, "first": 0.1064, "warm": 0.0977, "intervals": [0.1064, 0.0977, 0.1035, 0.0904], "elapsed": 2.726}
+{"agent": "claude", "rep": 3, "lead": 2.922, "first": 0.0457, "warm": 0.0329, "intervals": [0.0457, 0.0329, 0.0323, 0.0334], "elapsed": 5.103}
+{"agent": "claude", "rep": 4, "lead": 3.257, "first": 0.0654, "warm": 0.0448, "intervals": [0.0654, 0.0448, 0.0317, 0.0476], "elapsed": 4.25}
+{"agent": "aether", "rep": 4, "lead": 2.116, "first": 0.0841, "warm": 0.0856, "intervals": [0.0841, 0.0856, 0.1163, 0.0715], "elapsed": 2.684}
+{"agent": "dsh", "rep": 4, "lead": 4.582, "first": 0.1178, "warm": 0.0682, "intervals": [0.1178, 0.0588, 0.0682, 0.0762], "elapsed": 5.084}
+{"agent": "aether", "rep": 5, "lead": 1.96, "first": 0.1204, "warm": 0.0906, "intervals": [0.1204, 0.0906, 0.0951, 0.0742], "elapsed": 2.502}
+{"agent": "dsh", "rep": 5, "lead": 4.539, "first": 0.1051, "warm": 0.0768, "intervals": [0.1051, 0.0919, 0.0563, 0.0768], "elapsed": 5.054}
+{"agent": "claude", "rep": 5, "lead": 2.935, "first": 0.0472, "warm": 0.0334, "intervals": [0.0472, 0.0327, 0.0334, 0.0449], "elapsed": 3.852}
