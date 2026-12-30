@@ -99,7 +99,7 @@ class AuditTranscriptService:
     def read_page(self, conversation: dict[str, Any], *, limit: int, before: int | None = None) -> dict[str, Any]:
         session_id = conversation["session_id"]
         with store_service._connect() as conn:
-            if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='audit_transcript_sources'").fetchone():
+            if not settings.clustered and not conn.execute("SELECT 1 FROM sqlite_master WHERE name='audit_transcript_sources'").fetchone():
                 history_store._ensure(conn)
         # 命中索引时不等会话元数据写锁，避免等待 JSON 写盘与文件替换重试。
         _, page = self._cached_page(conversation, limit=limit, before=before)

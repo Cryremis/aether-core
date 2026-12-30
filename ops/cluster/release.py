@@ -1,0 +1,237 @@
+"""Explicit operations for a single, dedicated Compose canary stack."""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def compose_command():
+    for command in (["docker", "compose"], ["docker-compose"]):
+        if not shutil.which(command[0]):
+            continue
+        version = subprocess.run([*command, "version", "--short"], capture_output=True, text=True, timeout=15)
+        match = re.match(r"v?(\d+)\.(\d+)", version.stdout.strip())
+        if not version.returncode and match and tuple(map(int, match.groups())) >= (2, 20):
+            return command
+    raise RuntimeError("Install Docker Compose v2.20+ as a plugin or standalone executable")
+
+
+def local_images(lock):
+    """Use only immutable IDs from a trusted offline manifest, never arbitrary Compose fragments."""
+    images = lock["images"]
+    if set(images) != {"runtime", "db", "edge", "sandbox"} or lock["arch"] not in ("amd64", "arm64"):
+        raise ValueError("Invalid offline image set")
+    resolved = {}
+    for role, identity in images.items():
+        for image in dict.fromkeys((identity, lock.get("configs", {}).get(role, identity))):
+            if not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
+                raise ValueError("Expected immutable image IDs")
+            try:
+                actual = subprocess.check_output(["docker", "image", "inspect", "--format",
+                                                  "{{.Id}} {{.Os}}/{{.Architecture}}", image],
+                                                 text=True, stderr=subprocess.PIPE)
+            except subprocess.CalledProcessError:
+                continue
+            if actual.strip() == f"{image} linux/{lock['arch']}":
+                resolved[role] = image
+                break
+        else:
+            raise ValueError("Local image identity or platform mismatch")
+    return resolved
+
+
+class Stack:
+    def __init__(self, project, *, env_file=None, test_env=None, distributed=False, image_lock=None):
+        if not re.fullmatch(r"aether-[a-z0-9-]+", project):
+            raise ValueError("Use a dedicated aether-... project")
+        self.env = {**os.environ, **(test_env or {})}
+        self.images = None
+        self.args = [*compose_command(), "-p", project, "-f", str(HERE/"compose.yaml")]
+        if test_env is not None:
+            self.args += ["-f", str(HERE/"isolated.yaml"), "--env-file", os.devnull]
+        else:
+            self.args += ["-f", str(HERE/"production.yaml"), "--env-file", str(env_file.resolve(strict=True))]
+            if distributed:
+                self.args += ["-f", str(HERE/"distributed.yaml")]
+            if image_lock:
+                self.images = local_images(json.loads(image_lock.read_text(encoding="utf-8")))
+                self.env.update(RUNTIME_IMAGE=self.images["runtime"], SANDBOX_IMAGE=self.images["sandbox"])
+                self._overlay = tempfile.TemporaryDirectory(prefix="aether-offline-")
+                overlay = Path(self._overlay.name) / "images.json"
+                roles = dict(api="runtime", worker="runtime", scheduler="runtime", monitor="runtime",
+                             edge="edge", db="db", snapshot="db")
+                overlay.write_text(json.dumps({"services": {
+                    name: {"image": self.images[key], "pull_policy": "never"} for name, key in roles.items()
+                }}), encoding="utf-8")
+                self.args += ["-f", str(overlay)]
+        self.run("config", "--quiet")
+
+    def validate_production(self):
+        # 读取实际合并的配置，不向终端、日志或异常写入密钥。
+        cfg = json.loads(self.run("--profile", "ops", "config", "--format", "json", capture=True))
+        services = cfg["services"]
+        env = services["api"]["environment"]
+        db = services["db"]["environment"]
+        backup = next(v["source"] for v in services["snapshot"]["volumes"] if v["target"] == "/vault")
+        if not Path(backup).is_absolute() or Path(backup).resolve().is_relative_to("/srv/aethercore/storage"):
+            raise ValueError("Use a separate absolute backup directory outside live storage")
+        secrets = [db["POSTGRES_PASSWORD"], db["RUNTIME_PASSWORD"], env["AUTH_SECRET_KEY"],
+                   env["CAPABILITY_SECRET_ENCRYPTION_KEY"], env["AUTH_SYSTEM_ADMIN_PASSWORD"]]
+        if len(set(secrets)) != len(secrets) or any(len(value) < 24 for value in secrets):
+            raise ValueError("Provide independent production secrets of at least 24 characters")
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", db["RUNTIME_PASSWORD"]):
+            raise ValueError("Use a URL-safe database password")
+        webhook = services["monitor"]["environment"].get("ALERT_WEBHOOK", "")
+        if webhook and not webhook.startswith("https://"):
+            raise ValueError("Require an HTTPS alert webhook")
+        if self.images:
+            if services["api"]["image"] != self.images["runtime"]:
+                raise ValueError("Runtime image does not match offline manifest")
+        elif not re.fullmatch(r".+@sha256:[a-f0-9]{64}", services["api"]["image"]):
+            raise ValueError("Pin RUNTIME_IMAGE to a registry digest")
+
+    def run(self, *args, capture=False, stdin=None, timeout=180):
+        result = subprocess.run([*self.args, *args], env=self.env, check=True, input=stdin,
+                                stdout=subprocess.PIPE if capture else None, text=True, timeout=timeout)
+        if capture:
+            return result.stdout.strip()
+
+    def offline(self):
+        running = self.run("ps", "--services", "--status", "running", capture=True).splitlines()
+        if set(running) - {"db", "fixture"}:
+            raise RuntimeError("Stop all application services first")
+
+    def bootstrap(self):
+        self.offline()
+        self.run("up", "-d", "--wait", "db")
+        self.run("run", "--rm", "--no-deps", "-T", "api", "python", "check.py", "bootstrap")
+
+    def migrate(self):
+        self.bootstrap()
+        self.run("run", "--rm", "--no-deps", "-T", "api", "python", "-m", "app.cluster", "migrate")
+
+    def start(self):
+        self.run("run", "--rm", "--no-deps", "-T", "api", "python", "check.py", "before-start")
+        self.run("up", "-d", "--wait", "--wait-timeout", "100", "edge", "monitor", "scheduler", "worker")
+        self.preflight()
+
+    def preflight(self, limit=0, min_model_slots=0, *, live=False):
+        extra = ["--min-model-slots", str(min_model_slots)] if min_model_slots else []
+        self.run("exec", "-T", "api", "python", "check.py", "resize" if live else "preflight", "--limit", str(limit), *extra)
+        for _ in range(12):
+            try:
+                self.run("exec", "-T", "api", "python", "-c",
+                         "import httpx; c=httpx.Client(trust_env=False); "
+                         "c.get('http://edge:8080/api/v1/health/ready').raise_for_status(); "
+                         "c.get('http://monitor:9100/ready').raise_for_status(); "
+                         "assert c.get('http://edge:8080/api/v1/internal/lifecycle/metrics').status_code==404",
+                         timeout=20)
+                return
+            except subprocess.CalledProcessError:
+                time.sleep(2)
+        raise RuntimeError("Edge or monitor unhealthy")
+
+    def gate(self, *args):
+        output = self.run("exec", "-T", "api", "python", "-m", "app.cluster", "rollout", *args, capture=True)
+        state = json.loads(output.splitlines()[-1])
+        print(state, flush=True)
+        return state
+
+    def resize(self, limit, rate, revision, reason, min_model_slots=0):
+        # 只调整容量。并发 close 或其他操作改变 revision 时，数据库会拒绝本次更新。
+        state = self.gate()
+        if not state["max_inflight"] or not state["allowed"]:
+            raise ValueError("Admission closed. Use open after a full preflight")
+        if state["revision"] != revision:
+            raise ValueError("Stale revision, check rollout status")
+        self.preflight(limit, min_model_slots, live=True)
+        tenants = [part for key in state["allowed"] for part in ("--allow", key)]
+        return self.gate("--limit", str(limit), "--rate", str(rate), "--revision", str(revision),
+                         "--reason", reason, *tenants)
+
+    def stop(self, reason, *, drain_timeout=3600):
+        # 排空时仍需保留宿主回调、事件流、查询及取消入口。
+        if drain_timeout < 0:
+            raise ValueError("Drain timeout must be nonnegative")
+        start = time.monotonic()
+        closed = self.gate("--limit", "0", "--reason", reason)
+        revision = closed["revision"]
+        counters = ("inflight", "pending_shell_jobs", "active_tool_leases")
+        while True:
+            status = self.gate()
+            if status["max_inflight"] != 0 or status["revision"] != revision:
+                raise RuntimeError("Admission changed during drain. No services stopped")
+            if all(status[key] == 0 for key in counters):
+                break
+            remaining = start + drain_timeout - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Still draining. Admission closed, services still running")
+            time.sleep(min(5, remaining))
+        print(f"Drained in {time.monotonic() - start:.1f}s. Stopping edge", flush=True)
+        self.run("stop", "edge")
+        self.run("stop", "monitor", "api", "scheduler", "worker")
+
+    def snapshot(self, action, name):
+        if action == "restore":
+            self.bootstrap()
+        if action != "verify":
+            self.offline()
+        self.run("run", "--rm", "--no-deps", "-T", "snapshot", action, name, timeout=7200)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--env-file", required=True, type=Path)
+    parser.add_argument("--project", required=True)
+    parser.add_argument("--distributed", action="store_true")
+    parser.add_argument("--image-lock", type=Path, help="Trusted offline images.json, after docker load")
+    actions = parser.add_subparsers(dest="action", required=True)
+    for command in ("migrate", "start", "preflight", "status"):
+        actions.add_parser(command)
+    for command in ("backup", "restore", "verify"):
+        actions.add_parser(command).add_argument("name")
+    for command in ("open", "resize", "close", "stop"):
+        action = actions.add_parser(command)
+        action.add_argument("--reason", required=True)
+        if command == "stop":
+            action.add_argument("--drain-timeout", type=int, default=3600,
+                                help="Seconds to wait before aborting stop with services still running")
+        if command in ("open", "resize"):
+            action.add_argument("--limit", type=int, choices=[20, 100, 300, 500, 1000], required=True)
+            action.add_argument("--rate", type=int, required=True)
+            action.add_argument("--min-model-slots", type=int, default=0,
+                                help="Required concurrent requests to a single model upstream")
+            action.add_argument("--revision", type=int, required=True)
+            if command == "open":
+                action.add_argument("--allow", action="append", required=True)
+    opts = parser.parse_args()
+    # 紧急关流只依赖在线 API，不能要求所有离线镜像仍在本机。
+    control = opts.action in ("status", "close", "stop")
+    stack = Stack(opts.project, env_file=opts.env_file, distributed=opts.distributed,
+                  image_lock=None if control else opts.image_lock)
+    if opts.action not in ("status", "stop", "close"):
+        stack.validate_production()
+    if opts.action in ("backup", "verify", "restore"):
+        stack.snapshot(opts.action, opts.name)
+    elif opts.action == "status":
+        stack.gate()
+    elif opts.action == "resize":
+        stack.resize(opts.limit, opts.rate, opts.revision, opts.reason, opts.min_model_slots)
+    elif opts.action == "open":
+        stack.preflight(opts.limit, opts.min_model_slots)
+        tenants = [part for key in opts.allow for part in ("--allow", key)]
+        stack.gate("--limit", str(opts.limit), "--rate", str(opts.rate), "--revision", str(opts.revision),
+                   "--reason", opts.reason, *tenants)
+    elif opts.action == "close":
+        stack.gate("--limit", "0", "--reason", opts.reason)
+    elif opts.action == "stop":
+        stack.stop(opts.reason, drain_timeout=opts.drain_timeout)
+    else:
+        getattr(stack, opts.action)()

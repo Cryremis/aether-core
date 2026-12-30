@@ -7,6 +7,10 @@ import re
 import httpx
 
 
+class TenantBudgetExceeded(RuntimeError):
+    """租户日预算已耗尽，短时间重试不能恢复。"""
+
+
 class ModelStreamError(RuntimeError):
     """模型流不完整或存在协议差异，可归档片段后重新生成。"""
 
@@ -55,11 +59,13 @@ def public_run_error_code(exc: Exception) -> str:
     """终态携带稳定分类，宿主自行呈现提示，不依赖解析异常正文。"""
     # 引擎会包装异常；沿显式 cause 读取类型，绝不解析或回传诊断正文。
     seen: set[int] = set()
-    while not isinstance(exc, (httpx.HTTPStatusError, httpx.TransportError, ModelStreamError)):
+    while not isinstance(exc, (httpx.HTTPStatusError, httpx.TransportError, ModelStreamError, TenantBudgetExceeded)):
         if id(exc) in seen or not isinstance(exc.__cause__, Exception):
             break
         seen.add(id(exc))
         exc = exc.__cause__
+    if isinstance(exc, TenantBudgetExceeded):
+        return "MODEL_RATE_LIMITED"
     if isinstance(exc, httpx.HTTPStatusError):
         status = exc.response.status_code
         if status in {401, 403}:

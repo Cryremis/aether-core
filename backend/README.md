@@ -2,6 +2,14 @@
 
 AetherCore 后端服务。
 
+## 运行模式
+
+默认使用 `RUNTIME_ROLE=standalone`，一个 SQLite 文件只能启动一个 API 进程。原有端口和 Docker 沙箱策略不变。
+
+预生产集群采用 PostgreSQL，API、Worker、Scheduler 按角色启动。安装 `python -m pip install -e ".[cluster]"`，参考[集群环境示例](.env.cluster.example)和[部署、迁移、验收与回滚手册](../docs/runtime-rollout.md)。集群迁移需独立执行。已有业务写入后不能直接切回旧 SQLite 备份。
+
+使用 [Compose 灰度发布工具](../ops/cluster/README.md) 构建镜像、执行隔离验证与发布预检。集群 schema v3 默认关闭新 Run，完成租户配置和预检后显式放量。生产模板只在本机回环地址发布 18100 入口和 19100 监控端口。
+
 ## Skill 详情与市场发布者
 
 `GET /api/v1/agent/skills/preview` 根据已授权会话、Skill 名称和来源读取文件清单与 `SKILL.md`。市场使用 `GET /api/v1/extensions/{entry_id}/preview`，可用 `version` 选择已发布版本。两个接口都可以通过 `file_path` 请求单个包内文本文件。市场安装接口接受可选 `version`，省略时使用当前版本。
@@ -74,16 +82,4 @@ python -m uvicorn app.main:app --loop asyncio --host 127.0.0.1 --port 8100
 
 归档消息版本查询补充 `(session_id, message_id, seq DESC)` 联合索引，避免首次展开时反复扫描会话的全部归档。该数据库索引首次升级时需创建一次。2026-11-02 本地服务层样本（600 条消息、其中 500 条归档、含 1 个压缩事件）：首次创建审计索引约 126ms；100 次最新页读取中位数约 5.5ms、P95 约 8ms；100 次历史翻页中位数约 6.5ms、P95 约 10.4ms。不含网络和浏览器渲染耗时，生产延迟仍需结合部署环境验收。
 
-## 工具发现与执行
-
-宿主可通过已有工具描述符的 tags 选择以下能力。只接受可信注册方的声明。
-
-- `discovery:provider` 支持以 query 检索并加载工具。模型通过 discover_tools 的 provider 显式指定宿主发现源。普通查询复用当前轮次目录，names 支持一次精确查询最多八个工具。
-- `execution:parallel-read` 只用于无副作用、没有输出流、可独立执行的宿主工具。每批最多六个，其他操作保持串行。完成事件实时发送，模型历史按下发顺序记录。
-- `resource:资源族:字段名` 在同一运行进程的事件循环内，按平台、资源族和 ID 跨会话协调读写。读操作可共享，写操作独占。字段缺失或指定 * 时覆盖整个资源族。等待操作不应持有会阻塞输入、停止或恢复的锁。锁等待上限 30 秒。业务接口仍需提供鉴权、幂等与版本检查。
-
-sandbox_shell 默认前台运行。设置 yield_time_ms（0 到 20000）可提前返回，随后传 job_id 与 cursor 续读，或传 cancel=true 停止。list_jobs=true 可找回本会话的任务句柄。模型只在工具返回时收到输出，后台完成不会自动唤醒模型。
-
-后台命令使用独立进程，状态和最近 65536 字符保存在本机 SQLite。单机最多 16 个运行任务，每会话最多 4 个，Docker 工作区一次只接受一个后台任务。结果保留 24 小时，下次提交时清理过期记录。执行器失联超过 90 秒时返回状态未知，禁止自动重放。服务管理器若终止整个进程组，命令也可能随之结束。此功能不支持跨主机迁移。
-
-运行 `python -m pytest -n0 eval/job_restart.py eval/dispatch_load.py -s` 可验证进程恢复和回环 HTTP 调度吞吐。信任证书变更后需重启服务以刷新 TLS 配置。
+[工具发现、并发和沙箱续读](tool-dispatch.md)

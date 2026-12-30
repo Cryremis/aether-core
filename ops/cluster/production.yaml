@@ -1,0 +1,27 @@
+# Explicit production overlay for dedicated Linux nodes. Terminate TLS on the host.
+services:
+  edge:
+    ports: ["127.0.0.1:${EDGE_PORT:-18100}:8080"]
+    networks: [default, egress]
+  monitor:
+    ports: ["127.0.0.1:${MONITOR_PORT:-19100}:9100"]
+    networks: [default, egress]
+  api:
+    networks: [default, egress]
+  scheduler:
+    networks: [default, egress]
+  worker:
+    networks: [default, egress]
+    group_add: ["${DOCKER_GID:?}"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /usr/bin/docker:/usr/local/bin/docker:ro
+volumes:
+  data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /srv/aethercore/storage
+networks:
+  egress: {}

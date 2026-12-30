@@ -11,7 +11,17 @@
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
 import pytest
+
+# app.main 在收集测试时就会初始化数据库。每个 xdist 进程必须先绑定到自己的空目录。
+_collection_root = TemporaryDirectory(prefix="aethercore-tests-", ignore_cleanup_errors=True)
+os.environ["STORAGE_ROOT"] = str(Path(_collection_root.name).resolve())
+os.environ["RUNTIME_ROLE"] = "standalone"
+os.environ["METADATA_DB_NAME"] = "test.db"
 
 from app.core.config import settings
 from app.services.provider import models as provider_models

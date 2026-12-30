@@ -8,7 +8,7 @@ from app.services.agent_run_service import AgentRunBusy, AgentRunCapacity, agent
 from app.services.durable_io import durable_io, finish_on_cancel
 from app.services.platform_baseline_service import platform_baseline_service
 from app.services.scheduling.errors import ScheduleError
-from app.services.scheduling.service import schedule_service
+from app.services.scheduling.models import ScheduleIdentity
 from app.services.session_service import session_service
 from app.services.store import store_service
 
@@ -71,10 +71,16 @@ class ScheduleExecutor:
 
     def _prepare_session(self, task: dict[str, Any]) -> Any | None:
         if str(task["target_mode"]) == "existing_session":
-            session = session_service.get_or_create(str(task["target_session_id"]))
-            conversation = store_service.get_conversation_by_session(session.session_id)
-            if conversation is not None:
-                session.conversation_id = str(conversation["conversation_id"])
+            # 执行时重新核对当前绑定；目标被删除时不能静默创建同名空会话。
+            target = str(task["target_session_id"])
+            conversation = store_service.get_conversation_by_session(target)
+            identity = ScheduleIdentity(owner_user_id=task.get("owner_user_id"),
+                                        platform_id=task.get("platform_id"),
+                                        external_user_id=task.get("external_user_id"))
+            if not conversation or conversation.get("deleted_at") or not identity.matches(conversation):
+                raise ScheduleError("定时任务目标会话已删除或授权已变化，请重新绑定")
+            session = session_service.get_or_create(target)
+            session.conversation_id = str(conversation["conversation_id"])
             if store_service.get_active_agent_run_for_session(session.session_id) is not None:
                 return None if str(task["concurrency_policy"]) == "skip" else session
             return session
@@ -162,7 +168,9 @@ class ScheduleExecutor:
 
     @staticmethod
     def _result_summary(run: dict[str, Any]) -> str:
-        result = run.get("result_json") or {}
+        if run.get("status") == "waiting_input":
+            return "无人值守任务需要人工输入，请检查目标会话的工具绑定和授权后再运行"
+        result = run.get("result") or run.get("result_json") or {}
         if isinstance(result, str):
             import json
 
@@ -170,6 +178,8 @@ class ScheduleExecutor:
                 result = json.loads(result)
             except ValueError:
                 result = {}
+        if not isinstance(result, dict):
+            result = {}
         content = result.get("content") or result.get("message") or result.get("summary")
         text = str(content or "")
         return text[:500] or str(run.get("status") or "")

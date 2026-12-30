@@ -11,7 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from app.sandbox.models import SandboxWorkspace
-from app.sandbox.workspace_sync_helper import describe, safe_path
+from app.sandbox.workspace_sync_helper import add_entry, describe, safe_path
+from app.services.runtime_metrics import metrics
 
 
 @dataclass(frozen=True)
@@ -94,6 +95,8 @@ class WorkspaceSyncService:
                     relative = path.relative_to(workspace.root).as_posix()
                     safe_path(workspace.root, relative)
                     entry = describe(path)
+                    if entry["type"] == "socket":
+                        continue
                     if entry["type"] == "symlink" and not (path.parent / entry["target"]).resolve().is_relative_to(workspace.root.resolve()):
                         raise RuntimeError(f"符号链接超出工作区: {relative}")
                     entries[relative] = entry
@@ -108,6 +111,7 @@ class WorkspaceSyncService:
                 return True
         return False
 
+    @metrics.timed("workspace_hydrate")
     async def hydrate_container(
         self,
         *,
@@ -154,6 +158,7 @@ class WorkspaceSyncService:
             "tombstones": list(state.tombstones),
         })
 
+    @metrics.timed("workspace_capture")
     async def capture_container_delta(
         self, *, docker_binary: str, container_name: str, workspace: SandboxWorkspace,
     ) -> WorkspaceState:
@@ -172,9 +177,24 @@ class WorkspaceSyncService:
         if any(entry is None for entry in entries.values()):
             raise RuntimeError("同步期间文件发生变化，保留容器等待重试。")
         host = self._host_entries(workspace)
+        # Socket 只在进程存活时有意义。跳过它不能覆盖或删除原来的普通文件。
+        for path in list(entries):
+            if entries[path]["type"] == "socket":
+                if path in host:
+                    raise RuntimeError(f"容器套接字与宿主文件冲突: {path}")
+                del entries[path]
         # 若 API 在命令执行期间改写了同一路径，保留两端原件并要求重试，不静默覆盖上传。
         prior_host = checkpoint.get("host", {})
-        for path, entry in entries.items():
+        # 宿主已删除、容器内容与上次一致的技能视图不应被重新导出。
+        # 在下一次 hydrate 之前保留旧基线，新增/修改过的子文件仍按冲突处理。
+        stale = {path for path in prior_host if path.startswith("skills/") and path not in host}
+        for path in list(entries):
+            entry = entries[path]
+            if path in stale and self._same_entry(entry, prior_host[path]):
+                del entries[path]
+                continue
+            if any(parent.as_posix() in stale for parent in Path(path).parents):
+                raise RuntimeError(f"已删除技能目录内存在容器修改: {path}")
             if checkpoint and host.get(path) != prior_host.get(path) and not self._same_entry(host.get(path), entry):
                 raise RuntimeError(f"工作区文件存在并发修改，未覆盖宿主文件: {path}")
         for path in deleted:
@@ -209,7 +229,9 @@ class WorkspaceSyncService:
         state = WorkspaceState(tombstones=tombstones)
         self.save_state(workspace, state)
         self._write_json(self._checkpoint_path(workspace), {
-            "container": container_name, "host": self._host_entries(workspace),
+            "container": container_name,
+            "host": {**{path: prior_host[path] for path in stale if path not in deleted},
+                     **self._host_entries(workspace)},
             "container_entries": entries, "tombstones": list(tombstones),
         })
         return state
@@ -280,7 +302,7 @@ class WorkspaceSyncService:
                     target = safe_path(workspace.root, relative)
                     if describe(target) != entries[relative]:
                         raise RuntimeError(f"导入期间宿主文件发生变化: {relative}")
-                    handle.add(target, arcname=relative, recursive=False)
+                    add_entry(handle, target, relative)
             return archive_path
         except Exception:
             archive_path.unlink(missing_ok=True)

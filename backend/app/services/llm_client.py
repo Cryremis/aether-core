@@ -5,9 +5,10 @@ import asyncio
 import json
 import hashlib
 import logging
+import random
 import uuid
-from time import perf_counter
-from contextlib import aclosing, asynccontextmanager
+from time import monotonic, perf_counter
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from typing import Any, AsyncGenerator
 from urllib.parse import urlsplit
 from weakref import WeakValueDictionary
@@ -21,6 +22,7 @@ from app.services.llm_config_service import RuntimeLlmConfig
 from app.services.context.provider_adapters import NativeStream, native_message, native_request
 from app.services.context.inference_telemetry import AttemptTiming, attempt_timing
 from app.services.durable_io import durable_io
+from app.services.runtime_metrics import metrics
 
 
 logger = logging.getLogger(__name__)
@@ -32,6 +34,7 @@ class LlmClient:
     def __init__(self) -> None:
         self._clients: dict[asyncio.AbstractEventLoop, httpx.AsyncClient] = {}
         self._provider_slots = WeakValueDictionary()
+        self._cooldowns: dict[str, float] = {}
 
     @staticmethod
     def _new_client(transport: httpx.AsyncBaseTransport | None = None) -> httpx.AsyncClient:
@@ -51,20 +54,34 @@ class LlmClient:
                 self._clients.pop(loop, None)
 
     @asynccontextmanager
-    async def _connection(self, endpoint: str):
+    async def _connection(self, endpoint: str, *, config=None, payload=None, timing=None):
         loop = asyncio.get_running_loop()
         origin = urlsplit(endpoint).netloc.casefold()
-        slots = self._provider_slots.setdefault((loop, origin), asyncio.Semaphore(settings.max_concurrent_llm_requests_per_provider))
+        queued_at = perf_counter()
+        deadline = monotonic() + settings.llm_queue_timeout_seconds
+        slots = self._provider_slots.setdefault((loop, origin), asyncio.Semaphore(settings.local_model_slots))
         try:
             await asyncio.wait_for(slots.acquire(), settings.llm_queue_timeout_seconds)
         except TimeoutError as exc:
+            metrics.count("local_provider_rejected")
             raise httpx.PoolTimeout("模型供应商并发已满，等待超时") from exc
         try:
-            client = self._clients.get(loop)
-            if client is None:
-                async with self._new_client() as temporary_client:
-                    yield temporary_client
-            else:
+            # 收到 429 后给同一上游短暂退避，等待计入原排队期限，不重放已发出的请求。
+            while settings.clustered and (delay := self._cooldowns.get(origin, 0) - monotonic()) > 0:
+                delay += random.uniform(0, .25)
+                if monotonic() + delay >= deadline:
+                    metrics.count("local_provider_rejected")
+                    raise httpx.PoolTimeout("模型上游限流，退避时间超过排队期限")
+                await asyncio.sleep(delay)
+            async with AsyncExitStack() as stack:
+                if settings.clustered:
+                    from app.cluster.quota import budget
+                    tokens = self.estimate_payload_tokens(config, payload) + self.output_limit(config)
+                    await stack.enter_async_context(budget(origin, tokens, timing, deadline))
+                metrics.elapsed("provider_queue", queued_at)
+                client = self._clients.get(loop)
+                if client is None:
+                    client = await stack.enter_async_context(self._new_client())
                 yield client
         finally:
             slots.release()
@@ -406,6 +423,14 @@ class LlmClient:
         try:
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
+            if settings.clustered and response.status_code == 429:
+                metrics.count("upstream_429")
+                origin = urlsplit(str(exc.request.url)).netloc.casefold()
+                value = response.headers.get("retry-after", "").strip()
+                seconds = int(value) if value.isascii() and value.isdigit() and len(value) <= 9 else 1
+                now = monotonic()
+                self._cooldowns = {k: v for k, v in self._cooldowns.items() if v > now}
+                self._cooldowns[origin] = max(self._cooldowns.get(origin, 0), now + min(300, max(1, seconds)))
             detail = self._response_error_detail(response)
             if not detail:
                 raise
@@ -430,7 +455,7 @@ class LlmClient:
                 "request_hash": hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest(),
                 "output_limit": self.output_limit(config), "estimated_input_tokens": self.estimate_payload_tokens(config, payload)})
         try:
-            async with self._connection(url) as client:
+            async with self._connection(url, config=config, payload=payload, timing=timing) as client:
                 timing.request_started = perf_counter()
                 response = await client.post(url, headers=self._headers(config), json=payload)
                 timing.request_finished = perf_counter()
@@ -493,7 +518,7 @@ class LlmClient:
         url = self._endpoint(config)
         timing = attempt_timing.get()
         try:
-            async with self._connection(url) as client:
+            async with self._connection(url, config=config, payload=payload, timing=timing) as client:
                 if timing is not None:
                     timing.request_started = perf_counter()
                 async with client.stream("POST", url, headers=self._headers(config), json=payload) as response:

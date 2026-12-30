@@ -389,7 +389,7 @@ def test_run_resume_route_replays_gap_and_filters_live_duplicates(monkeypatch):
 
     monkeypatch.setattr(route.agent_run_service, "subscribe_from", subscribe)
     monkeypatch.setattr(route.agent_run_service, "unsubscribe", unsubscribe)
-    monkeypatch.setattr(route.agent_run_service, "list_events_after", lambda *args: [event(2)])
+    monkeypatch.setattr(route.agent_run_service, "read_event_page", lambda *args: ([event(2)], {"event_cursor": 2}))
 
     async def collect():
         response = await route.stream_run_events("resume", "run", auth=None, after_seq=1)
@@ -429,7 +429,7 @@ def test_expired_workbench_replay_is_explicit_before_and_after_sse_starts(monkey
 
         monkeypatch.setattr(route.agent_run_service, "subscribe_from", subscribe)
         monkeypatch.setattr(route.agent_run_service, "unsubscribe", unsubscribe)
-        monkeypatch.setattr(route.agent_run_service, "list_events_after", expired)
+        monkeypatch.setattr(route.agent_run_service, "read_event_page", expired)
         stream = await route.stream_run_events("resume", "run", auth=None, after_seq=3)
         frames = [frame async for frame in stream.body_iterator]
         assert "event: replay_expired" in frames[-1]

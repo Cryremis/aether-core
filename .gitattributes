@@ -1,0 +1,2 @@
+ops/cluster/*.sh text eol=lf
+backend/app/cluster/*.sql text eol=lf

@@ -510,10 +510,12 @@ class TestRealModelsDevAPI:
     需要验证真实 API 时通过环境变量 AETHERCORE_NETWORK_TESTS=1 显式启用。
     """
 
-    def test_fetch_real_api(self):
+    def test_fetch_real_api(self, monkeypatch):
         """测试真实API获取（手动运行时启用）"""
-        if not os.environ.get("AETHERCORE_NETWORK_TESTS"):
+        if os.environ.get("AETHERCORE_NETWORK_TESTS") != "1":
             pytest.skip("network-dependent test; set AETHERCORE_NETWORK_TESTS=1 to enable")
+        # 仅显式联网的用例解除 session 夹具的离线开关。
+        monkeypatch.delenv("AETHERCORE_DISABLE_MODELS_FETCH", raising=False)
         client = ModelsDevClient()
         data = client.fetch_from_models_dev()
 

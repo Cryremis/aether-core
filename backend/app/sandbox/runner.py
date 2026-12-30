@@ -57,12 +57,18 @@ class SandboxRunner:
             extra_kwargs["timeout_seconds"] = effective_timeout
         if output_callback is not None:
             extra_kwargs["output_callback"] = output_callback
-        result = await executor.run_shell(
-            workspace,
-            command,
-            active_shell,
-            **extra_kwargs,
-        )
+        from contextlib import nullcontext
+        from app.services.shell_jobs import workspace_access
+
+        # Docker 在 runtime 层准入，本地执行器直接在这里准入。
+        guard = workspace_access(workspace.workspace_id) if isinstance(executor, LocalSandboxExecutor) else nullcontext()
+        async with guard:
+            result = await executor.run_shell(
+                workspace,
+                command,
+                active_shell,
+                **extra_kwargs,
+            )
         if result.duration_ms <= 0:
             result = SandboxCommandResult(
                 command=result.command,

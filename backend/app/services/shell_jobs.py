@@ -8,14 +8,15 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 
 from app.core.config import settings
 from app.services.store import store_service
 from app.services.tool_result_service import ToolExecutionResult as Result
 
 DDL = """CREATE TABLE IF NOT EXISTS shell_jobs (
-    job_id TEXT PRIMARY KEY, owner TEXT NOT NULL, workspace TEXT NOT NULL,
+    job_id TEXT PRIMARY KEY, owner TEXT NOT NULL, workspace TEXT NOT NULL, node TEXT NOT NULL,
     state TEXT NOT NULL, heartbeat BIGINT NOT NULL, cancelled INTEGER NOT NULL DEFAULT 0,
     cursor_pos BIGINT NOT NULL DEFAULT 0, tail TEXT NOT NULL DEFAULT '', result TEXT NOT NULL DEFAULT ''
 )"""
@@ -35,31 +36,77 @@ def identity(session):
 @contextmanager
 def database(*, write=False):
     with store_service._connect(independent=True) as tx:
-        tx.execute(DDL)
-        if write:
-            tx.execute("BEGIN IMMEDIATE")
-        yield tx, int(time.time())
+        if not settings.clustered:
+            tx.execute(DDL)
+            if write:
+                tx.execute("BEGIN IMMEDIATE")
+            now = int(time.time())
+        else:
+            now = tx.execute("SELECT CAST(EXTRACT(EPOCH FROM clock_timestamp()) AS BIGINT)").fetchone()[0]
+        yield tx, now
+
+
+def has_workspace_job(tx, workspace, now):
+    # 集群执行器失联时仍可能存在外部副作用，人工核对前不复用同一工作区。
+    cutoff = 0 if settings.clustered else now - 90
+    return bool(tx.execute("""SELECT 1 FROM shell_jobs WHERE workspace=?
+        AND state IN ('starting','running') AND heartbeat>=? LIMIT 1""", (workspace, cutoff)).fetchone())
 
 
 def workspace_busy(workspace):
     with database() as (tx, now):
-        return bool(tx.execute("""SELECT 1 FROM shell_jobs WHERE workspace=?
-            AND state IN ('starting','running') AND heartbeat>=? LIMIT 1""", (workspace, now-90)).fetchone())
+        return has_workspace_job(tx, workspace, now)
+
+
+_executor_workspace = ContextVar("executor_workspace", default=None)
+
+
+@asynccontextmanager
+async def workspace_access(workspace, *, maintenance=False):
+    from app.services.resource_guard import lease
+
+    # 独立执行器已由 reserve 占位，不能再次与自己的任务争锁。
+    if not maintenance and _executor_workspace.get() == workspace:
+        yield
+        return
+    async with lease(("workspace:" + workspace, "*", int(maintenance)), workspace):
+        yield
 
 
 def reserve(key, owner, workspace):
     with database(write=True) as (tx, now):
-        tx.execute("DELETE FROM shell_jobs WHERE heartbeat<?", (now - 86400,))
+        if settings.clustered:
+            tx.lock("shell-job-admission")
+            if not tx.execute("SELECT 1 FROM workspace_nodes WHERE workspace_id=? AND node_id=? FOR SHARE",
+                              (workspace, settings.runtime_node_id)).fetchone():
+                return False
+        from app.services.resource_guard import DDL as leases_ddl, sandbox_full
+        scope = "workspace:" + workspace
+        if settings.clustered:
+            tx.lock("sandbox-slots:" + settings.runtime_node_id)
+            tx.lock("tool-resource:" + scope)
+        else:
+            tx.execute(leases_ddl)
+        if tx.execute("SELECT 1 FROM tool_resource_leases WHERE scope=? AND expires>? LIMIT 1",
+                      (scope, now)).fetchone():
+            return False
+        if settings.clustered:
+            tx.execute("DELETE FROM shell_jobs WHERE heartbeat<? AND state NOT IN ('starting','running')",
+                       (now - 86400,))
+        else:
+            tx.execute("DELETE FROM shell_jobs WHERE heartbeat<?", (now - 86400,))
         active = tx.execute("""SELECT COUNT(*),SUM(CASE WHEN owner=? THEN 1 ELSE 0 END)
             FROM shell_jobs WHERE state IN ('starting','running') AND heartbeat>=?""", (owner, now-90)).fetchone()
-        if active[0] >= 16 or (active[1] or 0) >= 4:
+        if settings.sandbox_executor == "docker" and has_workspace_job(tx, workspace, now):
             return False
-        if settings.sandbox_executor == "docker" and tx.execute(
-                "SELECT 1 FROM shell_jobs WHERE workspace=? AND state IN ('starting','running') AND heartbeat>=?",
-                (workspace, now-90)).fetchone():
+        if active[0] >= 128 or (active[1] or 0) >= 4:
             return False
-        tx.execute("""INSERT INTO shell_jobs(job_id,owner,workspace,state,heartbeat)
-                    VALUES(?,?,?,'starting',?)""", (key, owner, workspace, now))
+        node = settings.runtime_node_id or "standalone"
+        if sandbox_full(tx, node, now):
+            return False
+        tx.execute("""INSERT INTO shell_jobs(job_id,owner,workspace,node,state,heartbeat)
+                    VALUES(?,?,?,?,'starting',?)""",
+                   (key, owner, workspace, settings.runtime_node_id or "standalone", now))
         return True
 
 
@@ -124,14 +171,12 @@ class ShellJobs:
         if not key:
             if not session.workspace or session.workspace_id != session.workspace.workspace_id:
                 return failure("JOB_WORKSPACE", "缺少当前工作区绑定")
-            if "command" not in args or "cursor" in args or "cancel" in args:
-                return failure("JOB_ARGUMENTS", "新任务必须传 command，续读或取消时请传 job_id")
+            key = secrets.token_hex(16)
             from app.services.workspace_runtime_service import workspace_runtime_service
             if workspace_runtime_service.active_command_count(session.workspace_id):
                 return failure("JOB_BUSY", "工作区存在执行中的前台命令")
-            key = secrets.token_hex(16)
             if not await asyncio.to_thread(reserve, key, owner, session.workspace_id):
-                return failure("JOB_LIMIT", "工作区忙或后台任务已满")
+                return failure("JOB_LIMIT", "执行节点不可用或后台任务已满")
             try:
                 await asyncio.to_thread(spawn, key, session.workspace, args)
             except OSError:
@@ -153,7 +198,9 @@ class ShellJobs:
                 return Result(kind="shell.executed", summary="后台命令已退出",
                               status="success" if data["exit_code"] == 0 else "partial", data=data)
             if state in ("unknown", "failed"):
-                return failure("JOB_UNKNOWN", "执行器失联或命令异常，请核对实际状态，不要自动重放命令")
+                return Result.failure("shell.job", "无法确认最终状态", code="JOB_UNKNOWN",
+                    message="执行器失联或命令异常，请核对实际状态，不要自动重放命令", retryable=False,
+                    data={"job_id": key, "last_cursor": end, "last_output": tail[-4096:]})
             left = deadline - time.monotonic()
             if left <= 0 or (end > cursor and not cancelling):
                 start = end - len(tail)
@@ -183,8 +230,13 @@ async def execute(packet):
             return
         workspace = await asyncio.to_thread(workspace_service.resolve_workspace,
                                              packet["workspace"], packet["owner_session"])
-        task = asyncio.create_task(sandbox_runner.run_shell(workspace=workspace, command=packet["command"],
-            shell=packet["shell"], timeout_seconds=packet["timeout_seconds"], output_callback=append))
+        token = _executor_workspace.set(packet["workspace"])
+        try:
+            task = asyncio.create_task(sandbox_runner.run_shell(
+                workspace=workspace, command=packet["command"], shell=packet["shell"],
+                timeout_seconds=packet["timeout_seconds"], output_callback=append))
+        finally:
+            _executor_workspace.reset(token)
         while not task.done():
             await asyncio.wait({task}, timeout=.35)
             if not task.done() and not await asyncio.to_thread(publish, key, "running", cursor, tail):
@@ -208,4 +260,7 @@ async def execute(packet):
 shell_jobs = ShellJobs()
 
 if __name__ == "__main__":
-    asyncio.run(execute(json.load(sys.stdin.buffer)))
+    # -m 将当前模块加载为 __main__，执行器与准入逻辑必须共享同一份 ContextVar。
+    from app.services.shell_jobs import execute as execute_job
+
+    asyncio.run(execute_job(json.load(sys.stdin.buffer)))

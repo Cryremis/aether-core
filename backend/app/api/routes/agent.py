@@ -51,22 +51,21 @@ def _run_stream(session, run_id: str, after_seq: int, *, leading=()) -> Streamin
             queue, live = await agent_run_service.subscribe_from(run_id, after_seq=after_seq)
             try:
                 cursor = after_seq
-                events = await durable_io(agent_run_service.list_events_after, run_id, cursor)
-                current_run = store_service.get_agent_run(run_id) or {}
-                current_run["event_cursor"] = max(
-                    int(current_run.get("event_cursor") or 0), int(events[-1].seq or 0) if events else 0,
-                )
-                snapshot = agent_run_service.get_answerable_elicitation(session)
-                yield _sse(AgentEvent(type="elicitation_snapshot", session_id=session.session_id,
-                                      payload={"snapshot": snapshot.model_dump(mode="json")}))
-                for event in events:
-                    cursor = int(event.seq or cursor)
-                    historical_pause = agent_run_service.is_historical_pause(event.type, event.payload, cursor, current_run)
-                    if historical_pause:
-                        event = event.model_copy(update={"payload": {**event.payload, "historical_pause": True}})
-                    yield _sse(event)
-                    if event.type == "completed" and not historical_pause:
-                        return
+                first_page = True
+                async for events, current_run in agent_run_service.replay_pages(run_id, cursor):
+                    if first_page:
+                        snapshot = await durable_io(agent_run_service.get_answerable_elicitation, session)
+                        yield _sse(AgentEvent(type="elicitation_snapshot", session_id=session.session_id,
+                                              payload={"snapshot": snapshot.model_dump(mode="json")}))
+                        first_page = False
+                    for event in events:
+                        cursor = int(event.seq or cursor)
+                        historical_pause = agent_run_service.is_historical_pause(event.type, event.payload, cursor, current_run)
+                        if historical_pause:
+                            event = event.model_copy(update={"payload": {**event.payload, "historical_pause": True}})
+                        yield _sse(event)
+                        if event.type == "completed" and not historical_pause:
+                            return
                 if not live:
                     if cursor < current_run["event_cursor"]:
                         # 无实时订阅且历史超出单批上限，客户端按当前游标取下一批。
@@ -177,16 +176,18 @@ async def chat(request: AgentChatRequest, auth: AuthContext = Depends(get_auth_c
 
     if not request.session_id:
         raise HTTPException(status_code=400, detail="缺少 session_id")
-    session = _ensure_session_access(request.session_id, auth)
+    session = await durable_io(_ensure_session_access, request.session_id, auth)
     if request.run_id:
-        existing_run = store_service.get_agent_run(request.run_id)
+        existing_run = await durable_io(store_service.get_agent_run, request.run_id)
         if existing_run is None or str(existing_run["session_id"]) != session.session_id:
             raise HTTPException(status_code=404, detail="运行不存在于当前会话")
-    if request.run_id:
         return _run_stream(session, request.run_id, 0)
 
+    disabled = list(dict.fromkeys(request.disabled_capability_ids))[:512]
+    changed = disabled != session.disabled_capability_ids or request.allow_network not in (None, session.allow_network)
+
     def apply_capabilities():
-        session.disabled_capability_ids = list(dict.fromkeys(request.disabled_capability_ids))[:512]
+        session.disabled_capability_ids = disabled
         if request.allow_network is not None:
             session_service.set_allow_network(session, request.allow_network)
 
@@ -194,7 +195,8 @@ async def chat(request: AgentChatRequest, auth: AuthContext = Depends(get_auth_c
         run_id = await agent_run_service.start_chat_run(
             session, request.message, replace_last_user_message=request.replace_last_user_message,
             client_message_id=request.client_message_id, reasoning_effort=request.reasoning_effort,
-            emit_started=True, before_admission=apply_capabilities,
+            # 没有配置变更时允许复用已提交快照，准入事务仍会校验版本。
+            emit_started=True, before_admission=apply_capabilities if changed else None,
         )
     except AgentRunCapacity as exc:
         raise HTTPException(status_code=429, detail=str(exc), headers={"Retry-After": "1"}) from exc
@@ -447,8 +449,8 @@ async def stream_run_events(
     auth: AuthContext = Depends(get_auth_context),
     after_seq: int = Query(default=0, ge=0),
 ) -> StreamingResponse:
-    session = _ensure_session_access(session_id, auth)
-    run = store_service.get_agent_run(run_id)
+    session = await durable_io(_ensure_session_access, session_id, auth)
+    run = await durable_io(store_service.get_agent_run, run_id)
     if run is None or str(run["session_id"]) != session_id:
         raise HTTPException(status_code=404, detail="运行不存在于当前会话")
 

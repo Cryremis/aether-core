@@ -14,6 +14,7 @@ from app.core.config import settings
 from app.schemas.files import FileRecord
 from app.sandbox.manager import sandbox_manager
 from app.services.artifact_service import artifact_service
+from app.services.durable_io import durable_io
 from app.services.session_service import session_service
 from app.services.workspace_sync_service import workspace_sync_service
 from app.services.session_types import AgentSession
@@ -49,11 +50,32 @@ class FileService:
 
         suffix = Path(upload_file.filename or "").suffix
         safe_name = self._safe_filename(upload_file.filename or f"upload{suffix or '.bin'}")
-        target_path = self._dedupe_path(session.workspace.work_dir / safe_name)
-        target_path = sandbox_manager.ensure_within_workspace(session.workspace, target_path)
+        base = session.workspace.work_dir / safe_name
 
-        content = await upload_file.read()
-        target_path.write_bytes(content)
+        def copy_upload():
+            # 同名并发上传不能覆盖已存在的文件，独占创建冲突后重新选择文件名。
+            for _ in range(16):
+                path = sandbox_manager.ensure_within_workspace(session.workspace, self._dedupe_path(base))
+                try:
+                    output = path.open("xb")
+                    break
+                except FileExistsError:
+                    continue
+            else:
+                raise FileExistsError("Too many concurrent uploads with the same name")
+            try:
+                with output:
+                    while chunk := upload_file.file.read(1024 * 1024):
+                        output.write(chunk)
+            except OSError:
+                path.unlink(missing_ok=True)
+                raise
+            if settings.clustered and settings.runtime_s3_bucket:
+                from app.cluster.objects import archive
+                archive(session.workspace_id, session.workspace.root, path)
+            return path
+
+        target_path = await durable_io(copy_upload)
 
         media_type = upload_file.content_type or mimetypes.guess_type(safe_name)[0] or "application/octet-stream"
         record = self._record_from_path(
@@ -63,7 +85,7 @@ class FileService:
             media_type=media_type,
         )
         session.uploads.append(record.model_dump(mode="json"))
-        session_service.persist(session)
+        await session_service.persist_async(session)
         return record
 
     def list_uploads(self, session: AgentSession) -> list[FileRecord]:

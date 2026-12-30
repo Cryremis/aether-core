@@ -7,7 +7,7 @@ import sys
 
 def test_submitter_exits_before_job_completes(tmp_path):
     environment = dict(os.environ, STORAGE_ROOT=str(tmp_path), SANDBOX_EXECUTOR="local",
-                       SANDBOX_LOCAL_ENABLED="true",
+                       SANDBOX_LOCAL_ENABLED="true", RUNTIME_ROLE="standalone",
                        METADATA_DB_NAME="recovery-test.db")
     submit = """
 import asyncio, json, sys

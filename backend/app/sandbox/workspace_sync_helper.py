@@ -30,6 +30,8 @@ def describe(path: Path) -> dict:
         return {"type": "symlink", "target": os.readlink(path), "mode": mode}
     if stat.S_ISDIR(info.st_mode):
         return {"type": "directory", "mode": mode}
+    if stat.S_ISSOCK(info.st_mode):
+        return {"type": "socket"}
     if not stat.S_ISREG(info.st_mode):
         raise ValueError(f"Unsupported file type: {path}")
     digest = hashlib.sha256()
@@ -40,6 +42,12 @@ def describe(path: Path) -> dict:
     if (info.st_size, info.st_mtime_ns, info.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
         raise RuntimeError(f"File changed during sync: {path}")
     return {"type": "file", "size": info.st_size, "sha256": digest.hexdigest(), "mode": mode}
+
+
+def add_entry(archive: tarfile.TarFile, path: Path, relative: str) -> None:
+    # 每个硬链接独立携带内容，不跟随符号链接，也不接受跨路径的 tar 链接引用。
+    archive.inodes.clear()
+    archive.add(path, arcname=relative, recursive=False)
 
 
 def main() -> None:
@@ -63,7 +71,7 @@ def main() -> None:
             path = safe_path(root, relative)
             if describe(path) != expected:
                 raise RuntimeError(f"File changed before export: {relative}")
-            archive.add(path, arcname=relative, recursive=False)
+            add_entry(archive, path, relative)
             if describe(path) != expected:
                 raise RuntimeError(f"File changed during export: {relative}")
 

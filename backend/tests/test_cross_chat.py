@@ -14,6 +14,7 @@ from app.services.context.message_adapter import context_message_adapter
 from app.services.cross_chat_service import APPROVE, cross_chat_service
 from app.services.cross_chat_store import cross_chat_store
 from app.services.runtime_state import runtime_state_service
+from app.services.session_cache import SessionCache
 from app.services.session_service import session_service
 from app.services.store import store_service
 from app.services.tool_result_service import tool_result_renderer
@@ -29,7 +30,7 @@ def runtime(tmp_path, monkeypatch):
     monkeypatch.setattr(agent_run_service, "_lock", asyncio.Lock())
     monkeypatch.setattr(agent_run_service, "_runs", {})
     monkeypatch.setattr(agent_run_service, "_session_runs", {})
-    monkeypatch.setattr(session_service, "_sessions", {})
+    monkeypatch.setattr(session_service, "_sessions", SessionCache())
     store_service.initialize()
 
     def create(name, *, owner=17, platform=None, external=None, org=None, visibility="normal"):

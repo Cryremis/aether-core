@@ -79,6 +79,7 @@ def list_capabilities(session_id: str | None = None, auth: AuthContext = Depends
         session = _session(session_id, auth)
         session_skills = [item.model_dump(mode="json") for item in skill_service.list_for_session(session)]
         user_mcp = capability_service.list_effective_mcp(session)
+        tool_catalog_service.refresh(session)
         connected_sources = set(session.host_tool_collections)
         user_mcp = [dict(item, status="connected" if f"mcp:{item['id']}" in connected_sources else item.get("status", "configured")) for item in user_mcp]
     principal = str(auth.user.user_id) if auth.user else f"{auth.platform_id}:{auth.external_user_id}"
@@ -180,7 +181,7 @@ async def connect_mcp(name: str, session_id: str, auth: AuthContext = Depends(ge
     try:
         descriptors = await mcp_runtime_service.discover(session, config)
         mutation = tool_catalog_service.replace(session, descriptors, source_id=f"mcp:{config['id']}", replace_all=False)
-        session_service.persist(session)
+        session_service.persist_catalog(session)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"MCP 连接失败: {exc}") from exc
     return ApiResponse(message="MCP 已连接", data={"name": name, "status": "connected", "tool_count": len(descriptors), "catalog_revision": mutation.revision})
@@ -234,5 +235,5 @@ def disconnect_mcp(name: str, session_id: str, auth: AuthContext = Depends(get_a
     configs = [item for item in capability_service.list_effective_mcp(session) if item["name"] == name]
     for config in configs:
         tool_catalog_service.replace(session, [], source_id=f"mcp:{config['id']}", replace_all=False)
-    session_service.persist(session)
+    session_service.persist_catalog(session)
     return ApiResponse(message="MCP 已断开", data={"name": name, "status": "configured"})

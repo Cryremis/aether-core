@@ -15,7 +15,12 @@ from app.services.workspace_sync_service import WorkspaceState, WorkspaceSyncSer
 
 @pytest.fixture
 def workspace(tmp_path, monkeypatch):
+    from app.services.store import store_service
+
+    # 单独运行时也要为市场技能挂载视图准备数据库，不能依赖其他测试的初始化。
     monkeypatch.setattr(settings, "storage_root", tmp_path / "storage")
+    monkeypatch.setattr(store_service, "_db_path", tmp_path / "runtime.db")
+    store_service.initialize()
     return sandbox_manager.ensure_workspace("ws_sync", "sess_sync")
 
 
@@ -215,3 +220,89 @@ def test_pending_sync_survives_failure_blocks_collection_and_can_retry(workspace
     monkeypatch.setattr(service, "_detect_runtime_recreate_reason", lambda *args: None)
     asyncio.run(service._ensure_runtime_locked(workspace))
     assert not pending.exists() and not failed.exists()
+
+
+def test_export_hardlinks_as_independent_files(tmp_path, workspace):
+    import subprocess
+    import sys
+    from app.sandbox import workspace_sync_helper
+
+    first = workspace.work_dir / "first"
+    second = workspace.work_dir / "second"
+    first.write_bytes(b"content")
+    second.hardlink_to(first)
+    service = WorkspaceSyncService()
+    entries = service._host_entries(workspace)
+    request = dict(action="export", root=str(workspace.root), entries=entries)
+    result = subprocess.run([sys.executable, workspace_sync_helper.__file__],
+                            input=json.dumps(request).encode(), capture_output=True, check=True)
+    archive = tmp_path / "export.tar"
+    archive.write_bytes(result.stdout)
+    staging = tmp_path / "staged"
+    staging.mkdir()
+    service._extract_entries(archive, staging, entries)
+    assert (staging / "work/second").read_bytes() == first.read_bytes()
+    assert not (staging / "work/second").samefile(staging / "work/first")
+    hydration = service._build_delta_archive(workspace, entries)
+    try:
+        with tarfile.open(hydration) as handle:
+            assert handle.getmember("work/second").isfile()
+    finally:
+        hydration.unlink()
+
+
+def test_socket_is_not_exported_or_allowed_to_replace_host(workspace, monkeypatch):
+    service = WorkspaceSyncService()
+
+    async def diff(**kwargs):
+        return [("A", "work/temp.sock")]
+
+    async def inspect(*args):
+        return {"work/temp.sock": {"type": "socket"}}
+
+    monkeypatch.setattr(service, "_list_container_diff", diff)
+    monkeypatch.setattr(service, "_inspect_container_paths", inspect)
+    capture(service, workspace)
+    target = workspace.work_dir / "temp.sock"
+    assert not target.exists()
+    target.write_text("keep")
+    with pytest.raises(RuntimeError, match="冲突"):
+        capture(service, workspace)
+    assert target.read_text() == "keep"
+
+
+def test_deleted_skill_not_resurrected_but_concurrent_edits_block(tmp_path, workspace, monkeypatch):
+    service = WorkspaceSyncService()
+    root = tmp_path / "container"
+    relative = "skills/old/SKILL.md"
+    source = root / relative
+    source.parent.mkdir(parents=True)
+    source.write_text("original")
+    diff = [("A", "skills/old"), ("A", relative)]
+    exports = []
+    fake_container(service, monkeypatch, root, diff, exports)
+    capture(service, workspace)
+    (workspace.root / relative).unlink()
+    (workspace.skills_dir / "old").rmdir()
+    capture(service, workspace)
+    assert len(exports) == 1
+    assert not (workspace.skills_dir / "old").exists()
+    assert service.has_pending_host_changes(workspace, "container")
+    source.write_text("container edit")
+    with pytest.raises(RuntimeError, match="修改"):
+        capture(service, workspace)
+    assert not (workspace.skills_dir / "old").exists()
+
+
+def test_linux_socket_does_not_enter_host_manifest(workspace, monkeypatch):
+    import socket
+    import sys
+
+    if not sys.platform.startswith("linux"):
+        pytest.skip("requires Linux UNIX-domain sockets")
+    monkeypatch.chdir(workspace.work_dir)
+    with socket.socket(socket.AF_UNIX) as active:
+        active.bind("ssh.sock")
+        assert describe(Path("ssh.sock"))["type"] == "socket"
+        assert "work/ssh.sock" not in WorkspaceSyncService()._host_entries(workspace)
+        assert Path("ssh.sock").is_socket()

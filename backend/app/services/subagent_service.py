@@ -5,7 +5,9 @@ import json
 import uuid
 from typing import Any
 
+from app.core.config import settings
 from app.schemas.agent import AgentEvent
+from app.services.runtime_metrics import metrics
 from app.services.agent_run_service import agent_run_service
 from app.services.context.message_adapter import context_message_adapter
 from app.services.session_service import session_service
@@ -89,22 +91,26 @@ class SubagentService:
             full_task = f"{task}\n\nAdditional instructions:\n{instructions}"
 
         subagent_id = f"subagent_{uuid.uuid4().hex}"
+
+        def register(run_id):
+            store_service.create_subagent(
+                subagent_id=subagent_id, latest_run_id=run_id, workspace_id=parent_session.workspace_id,
+                parent_run_id=parent_run_id, parent_session_id=parent_session.session_id,
+                child_session_id=child_session.session_id, name=name, task=task,
+            )
+
         latest_run_id = await agent_run_service.start_chat_run(
             child_session,
             full_task,
             parent_run_id=parent_run_id,
             agent_kind="subagent",
+            **({"register_child": register} if settings.clustered else {}),
         )
-        row = store_service.create_subagent(
-            subagent_id=subagent_id,
-            latest_run_id=latest_run_id,
-            workspace_id=parent_session.workspace_id,
-            parent_run_id=parent_run_id,
-            parent_session_id=parent_session.session_id,
-            child_session_id=child_session.session_id,
-            name=name,
-            task=task,
-        )
+        if not settings.clustered:
+            register(latest_run_id)
+        row = store_service.get_subagent(subagent_id)
+        if row is None:
+            raise RuntimeError("Missing child registration")
         self._start_watcher(
             parent_run_id=parent_run_id,
             parent_session_id=parent_session.session_id,
@@ -151,13 +157,19 @@ class SubagentService:
             raise RuntimeError("子 Agent 正在执行，请先等待当前任务完成")
 
         child_session = session_service.get_or_create(str(row["child_session_id"]))
+
+        def register(run_id):
+            store_service.set_subagent_latest_run(subagent_id, run_id, parent_run_id=parent_run_id)
+
         new_run_id = await agent_run_service.start_chat_run(
             child_session,
             message,
             parent_run_id=parent_run_id,
             agent_kind="subagent",
+            **({"register_child": register} if settings.clustered else {}),
         )
-        store_service.set_subagent_latest_run(subagent_id, new_run_id)
+        if not settings.clustered:
+            register(new_run_id)
         self._start_watcher(
             parent_run_id=parent_run_id,
             parent_session_id=parent_session.session_id,
@@ -211,11 +223,11 @@ class SubagentService:
 
             future = self._futures.get(str(row["subagent_id"]))
             if future is not None and not future.done():
-                await future
-            else:
+                await asyncio.shield(future)
+            if settings.clustered or future is None or future.cancelled():
                 # 进程重启后没有内存 watcher，则按持久状态短轮询恢复。
                 while True:
-                    current = store_service.get_agent_run(latest_run_id)
+                    current = await asyncio.to_thread(store_service.get_agent_run, latest_run_id)
                     if current is None or str(current.get("status")) not in {
                         "queued",
                         "running",
@@ -388,12 +400,14 @@ class SubagentService:
                     else ""
                 )
                 error_text = error.get("message") if isinstance(error, dict) else str(error or "")
-                store_service.update_subagent(
-                    subagent_id,
-                    status=status,
-                    result_text=result_text or None,
-                    error_text=error_text or None,
-                )
+                # PostgreSQL 的终态触发器以 latest_run_id 为条件更新，旧 watcher 不得覆盖新一轮。
+                if not settings.clustered:
+                    store_service.update_subagent(
+                        subagent_id,
+                        status=status,
+                        result_text=result_text or None,
+                        error_text=error_text or None,
+                    )
                 await self._inject_result(
                     parent_run_id=parent_run_id,
                     parent_session_id=parent_session_id,
@@ -406,11 +420,19 @@ class SubagentService:
                 if not future.done():
                     future.set_result(self._public_row(store_service.get_subagent(subagent_id) or {}))
             except Exception as exc:  # noqa: BLE001
-                store_service.update_subagent(subagent_id, status="failed", error_text=str(exc))
+                if settings.clustered:
+                    metrics.count("subagent_notification_errors")
+                else:
+                    store_service.update_subagent(subagent_id, status="failed", error_text=str(exc))
                 if not future.done():
-                    future.set_exception(exc)
+                    if settings.clustered:
+                        # 父 Run 结束或失去租约时，原 watcher 不再有权推进父会话。
+                        future.set_result({})
+                    else:
+                        future.set_exception(exc)
             finally:
-                self._futures.pop(subagent_id, None)
+                if self._futures.get(subagent_id) is future:
+                    self._futures.pop(subagent_id, None)
 
         watcher = lifecycle_service.create_task(watch(), label="subagent_results")
         self._watchers.add(watcher)
@@ -429,7 +451,7 @@ class SubagentService:
     ) -> None:
         parent = session_service.get_or_create(parent_session_id)
         row = store_service.get_subagent(subagent_id)
-        if row is not None and row.get("destroyed_at"):
+        if row is not None and (row.get("destroyed_at") or row["latest_run_id"] != latest_run_id):
             return
         content = f"Subagent {name} {status}: {result_text}"
         turn_index = max([int(item.get("turn_index") or 0) for item in parent.messages], default=0) + 1

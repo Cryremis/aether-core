@@ -74,7 +74,7 @@ class MockSse(httpx.AsyncByteStream):
         yield b"data: [DONE]\n\n"
 
 
-def mock_transport(delay: float = 0) -> httpx.MockTransport:
+def mock_transport(delay: float = 0, *, content_frames: int = 1) -> httpx.MockTransport:
     async def respond(request: httpx.Request) -> httpx.Response:
         payload = json.loads(request.content)
         context = active_eval_fixtures.get()
@@ -98,6 +98,9 @@ def mock_transport(delay: float = 0) -> httpx.MockTransport:
                   {"choices": [{"index": 0, "delta": {}, "finish_reason": reason}]},
                   {"choices": [], "usage": {"prompt_tokens": prompt, "completion_tokens": 12,
                                            "prompt_tokens_details": {"cached_tokens": 0}}}]
+        if content_frames > 1 and reason == "stop":
+            frames = [frames[0]] * content_frames + frames[1:]
+            frames[-1]["usage"]["completion_tokens"] *= content_frames
         return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=MockSse(frames, delay))
 
     return httpx.MockTransport(respond)
@@ -107,12 +110,13 @@ def mock_transport(delay: float = 0) -> httpx.MockTransport:
 async def isolated_runtime(*, storage: Path, mock: bool, concurrency: int, mock_delay: float = 0):
     if not mock and (not os.environ.get("EVAL_LLM_BASE_URL") or not os.environ.get("EVAL_LLM_MODEL")):
         raise ValueError("Set EVAL_LLM_BASE_URL and EVAL_LLM_MODEL, or use --mock-llm")
-    names = ("storage_root", "llm_base_url", "llm_model", "llm_api_key", "llm_model_discovery_enabled", "models_fetch_enabled", "llm_network_enabled",
+    names = ("runtime_role", "storage_root", "llm_base_url", "llm_model", "llm_api_key", "llm_model_discovery_enabled", "models_fetch_enabled", "llm_network_enabled",
              "sandbox_allow_network", "context_compaction_model_enabled", "max_concurrent_agent_runs",
              "max_concurrent_llm_requests_per_provider", "agent_model_retry_attempts")
     previous = {name: getattr(settings, name) for name in names}
     previous_db = store_service._db_path
     try:
+        settings.runtime_role = "standalone"
         settings.storage_root = storage
         store_service._db_path = settings.storage_root / "eval.db"
         settings.llm_base_url = "http://model.eval.invalid/v1" if mock else os.environ["EVAL_LLM_BASE_URL"]

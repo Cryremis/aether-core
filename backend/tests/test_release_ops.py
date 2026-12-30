@@ -1,0 +1,273 @@
+"""Release gates and alert boundaries, including process restarts and webhook outages."""
+import importlib.util
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+
+
+def load(name):
+    path = Path(__file__).resolve().parents[2] / "ops" / "cluster" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+monitor = load("monitor")
+check = load("check")
+release = load("release")
+
+
+def test_compose_prefers_plugin_and_rejects_legacy(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(release.shutil, "which", lambda name: name)
+    versions = {"docker": "v2.39.4-desktop.1", "docker-compose": "2.27.0"}
+    monkeypatch.setattr(release.subprocess, "run", lambda cmd, **kw:
+                        SimpleNamespace(returncode=0, stdout=versions[cmd[0]]))
+    assert release.compose_command() == ["docker", "compose"]
+    versions["docker"] = ""
+    assert release.compose_command() == ["docker-compose"]
+    versions["docker-compose"] = "1.25.0"
+    with pytest.raises(RuntimeError):
+        release.compose_command()
+
+
+def test_platform_wheels_keep_identical_dependency_versions():
+    root = Path(__file__).resolve().parents[2] / "ops" / "cluster"
+    locks = []
+    for arch in ("amd64", "arm64"):
+        lines = (root / f"linux-{arch}.lock").read_text().splitlines()[1:]
+        assert all(len(line.split("--hash=sha256:")[1]) == 64 for line in lines)
+        locks.append([line.split()[0] for line in lines])
+    assert locks[0] == locks[1]
+
+
+def test_offline_images_require_local_pinned_platform(monkeypatch):
+    image = "sha256:" + "f" * 64
+    images = dict.fromkeys(("runtime", "db", "edge", "sandbox"), image)
+    lock = {"arch": "arm64", "images": images}
+    monkeypatch.setattr(release.subprocess, "check_output", lambda *a, **kw: image + " linux/arm64")
+    assert release.local_images(lock) == images
+    with pytest.raises(ValueError, match="platform"):
+        release.local_images({**lock, "arch": "amd64"})
+    images["edge"] = "nginx:latest"
+    with pytest.raises(ValueError, match="immutable"):
+        release.local_images(lock)
+
+
+def test_observed_latency_thresholds():
+    snapshot = {"counts": {}, "upper_bounds_ms": [200, 250, 1000, 5000, 30000, None],
+                "histograms": {"ttft_ms": [1, 0, 0, 2, 1, 0], "shell_execution": [0, 0, 0, 0, 1, 2]}}
+    series = monitor.series(snapshot)
+    assert series["ttft_ms_samples"] == 4
+    assert series["ttft_ms_slow"] == 1
+    assert series["shell_execution_slow"] == 2
+
+
+def sample(accepted=0, slow=0, failed=0):
+    cluster = dict.fromkeys(monitor.GAUGES, 0)
+    snapshot = {"counts": {}, "histograms": {"admission": [accepted, slow, 0, 0]},
+                "upper_bounds_ms": [200, 250, 1000, None]}
+    cluster.update(members=[{"member": "worker:one", "role": "worker",
+                             "metrics": {**snapshot, "histograms": {}}}],
+                   failed_5m=failed, completed_5m=999, max_inflight=20)
+    return {**snapshot, "runs": {"cluster": cluster, "subscribers": 0}}
+
+
+def test_alert_window_resets_and_thresholds():
+    window = monitor.Window(1)
+    assert not window.evaluate(sample(), 0)[1]
+    assert not window.evaluate(sample(95, 5, 1), 5)[1]
+    values, alerts = window.evaluate(sample(95, 6, 2), 10)
+    assert alerts == {"admission_latency", "run_failures"}
+    assert values["admission_samples_5m"] == 101
+    values, alerts = window.evaluate(sample(1, 0), 310)
+    assert not alerts and values["admission_samples_5m"] == 1
+    missing = sample()
+    missing["runs"]["cluster"]["members"] = []
+    assert "worker_missing" in window.evaluate(missing, 320)[1]
+
+
+def test_failed_webhook_retries_and_reports_recovery():
+    events = []
+
+    def handle(request):
+        events.append(json.loads(request.content))
+        return httpx.Response(503 if len(events) == 1 else 200)
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        delivery = monitor.Delivery("https://fixture.invalid/alerts")
+        assert not delivery.send(client, {"expired"}, 1)
+        assert delivery.send(client, set(), 6)
+        assert events[-1]["resolved"] == ["expired"]
+        delivery.send(client, {"backlog"}, 10)
+        delivery.send(client, {"backlog"}, 11)
+        assert len(events) == 3
+        delivery.send(client, set(), 20)
+        assert events[-1]["resolved"] == ["backlog"]
+
+
+def test_stage_requires_live_main_slots_and_failure_margin():
+    worker = {"role": "worker", "metrics": {"main_slots": 112, "model_slots": 32}}
+    check.validate_capacity([worker], 20, 16)
+    with pytest.raises(ValueError):
+        check.validate_capacity([worker], 300, 32)
+    with pytest.raises(ValueError):
+        check.validate_capacity([worker]*13, 1000, 500)
+    with pytest.raises(ValueError, match="FAILURE_DOMAIN"):
+        check.validate_capacity([worker]*14, 1000, 500)
+    nodes = [dict(worker, metrics=dict(worker["metrics"], failure_domain=str(i))) for i in range(14)]
+    check.validate_capacity(nodes, 1000, 500)
+    nodes[-1]["metrics"]["failure_domain"] = "0"
+    with pytest.raises(ValueError, match="Insufficient"):
+        check.validate_capacity(nodes, 1000, 500)
+
+
+def test_model_target_checks_provider_and_largest_worker_independently():
+    workers = [{"role": "worker", "metrics": {"main_slots": 800, "model_slots": n, "failure_domain": str(i)}}
+               for i, n in enumerate((600, 500, 500))]
+    check.validate_capacity(workers, 1000, 1000, 1000)
+    with pytest.raises(ValueError, match="only 999"):
+        check.validate_capacity(workers, 1000, 999, 1000)
+    workers[1]["metrics"]["model_slots"] = 499
+    with pytest.raises(ValueError, match="only 999"):
+        check.validate_capacity(workers, 1000, 2000, 1000)
+    check.validate_capacity(workers[:1], 20, 20, 20)
+    for invalid in (-1, 21):
+        with pytest.raises(ValueError, match="target"):
+            check.validate_capacity(workers, 20, 100, invalid)
+
+
+def test_http_load_requires_producer_overlap_and_enforces_delivery_latency():
+    fixture = load("fixture")
+    assert fixture.overlap_seconds([1, 4], [6, 8], 2) == 2
+    assert fixture.overlap_seconds([1, 4], [6], 2) == 0
+    report = dict(failures={}, overlap_s=2, producer_overlap_s=1, max_gap_s=.8, delivery_p95_s=.25)
+    fixture.check_load(report, 1, 800, 250)
+    with pytest.raises(RuntimeError, match="simultaneous"):
+        fixture.check_load(report, 2, 0, 0)
+    with pytest.raises(RuntimeError, match="delivery"):
+        fixture.check_load(report, 1, 0, 249)
+    with pytest.raises(RuntimeError, match="max_gap"):
+        fixture.check_load(report, 1, 799, 0)
+
+
+def test_single_host_capacity_checks_headroom_without_fake_domains():
+    members = [{"role": "worker", "metrics": dict(main_slots=715, model_slots=500, failure_domain="same")}] * 2
+    check.validate_capacity(members, 1000, 0, 1000, "capacity")
+    with pytest.raises(ValueError, match="Insufficient"):
+        check.validate_capacity(members, 1000, 0)
+    with pytest.raises(ValueError, match="Insufficient"):
+        check.validate_capacity(members[:1], 1000, 0, policy="capacity")
+    with pytest.raises(ValueError, match="only 16"):
+        check.validate_capacity(members, 1000, 16, 17, "capacity")
+    with pytest.raises(ValueError, match="CAPACITY_POLICY"):
+        check.validate_capacity(members, 1000, 0, policy="typo")
+
+
+def test_log_only_alerts_report_failure_and_recovery_without_network(capsys):
+    delivery = monitor.Delivery("")
+    assert delivery.send(None, {"worker_missing"}, 0)
+    assert delivery.send(None, set(), 1)
+    fired, resolved = map(json.loads, capsys.readouterr().out.splitlines())
+    assert fired["firing"] == resolved["resolved"] == ["worker_missing"]
+
+
+def test_provider_backpressure_respects_deadline_without_replay(monkeypatch):
+    import asyncio
+    from app.core.config import settings
+    from app.services.llm_client import LlmClient
+
+    monkeypatch.setattr(settings, "runtime_role", "worker")
+    monkeypatch.setattr(settings, "max_concurrent_llm_requests_per_provider", 0)
+    monkeypatch.setattr(settings, "llm_queue_timeout_seconds", 1)
+    assert settings.local_model_slots == settings.max_concurrent_agent_runs
+    llm = LlmClient()
+    endpoint = "https://limited.invalid/model"
+    response = httpx.Response(429, headers={"Retry-After": "15"}, request=httpx.Request("POST", endpoint))
+    with pytest.raises(httpx.HTTPStatusError):
+        llm._raise_for_status_with_detail(response)
+
+    async def blocked():
+        with pytest.raises(httpx.PoolTimeout, match="退避"):
+            async with llm._connection(endpoint):
+                pytest.fail("rate-limited request was sent")
+    asyncio.run(blocked())
+
+
+def test_hot_resize_keeps_tenants_and_never_closes_on_failure(monkeypatch):
+    stack = release.Stack.__new__(release.Stack)
+    before = dict(max_inflight=20, allowed=["platform:3", "user:2"], revision=7)
+    writes = []
+
+    def gate(*args):
+        if args:
+            writes.append(args)
+        return before
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("missing worker")
+
+    monkeypatch.setattr(stack, "gate", gate)
+    monkeypatch.setattr(stack, "preflight", unavailable)
+    with pytest.raises(RuntimeError, match="missing worker"):
+        stack.resize(100, 5, 7, "expand")
+    with pytest.raises(ValueError, match="Stale"):
+        stack.resize(100, 5, 6, "stale")
+    assert not writes
+    monkeypatch.setattr(stack, "preflight", lambda limit, slots, *, live: None)
+    stack.resize(100, 5, 7, "expand")
+    assert writes == [("--limit", "100", "--rate", "5", "--revision", "7", "--reason", "expand",
+                       "--allow", "platform:3", "--allow", "user:2")]
+    before["max_inflight"] = 0
+    with pytest.raises(ValueError, match="closed"):
+        stack.resize(20, 2, 7, "closed")
+    assert len(writes) == 1
+
+
+def test_monitor_advisories_do_not_mask_hard_failures():
+    transient = {"run_failures", "queue_to_start_latency", "admission_latency"}
+    assert monitor.monitor_ready(True, transient)
+    assert not monitor.monitor_ready(False, set())
+    for issue in ("worker_missing", "cluster_unavailable", "unresolved_effects", "unknown"):
+        assert not monitor.monitor_ready(True, transient | {issue})
+
+
+def test_storage_audit_fails_on_inaccessible_directory(tmp_path, monkeypatch):
+    child = tmp_path / "unwritable"
+    child.mkdir()
+    check.audit_storage(tmp_path)
+    monkeypatch.setattr(check.os, "access", lambda path, mode: Path(path) != child)
+    with pytest.raises(ValueError, match="ownership"):
+        check.audit_storage(tmp_path)
+
+
+@pytest.mark.parametrize("counter", ["inflight", "pending_shell_jobs", "active_tool_leases"])
+def test_stop_keeps_edge_until_drained(monkeypatch, counter):
+    stack = release.Stack.__new__(release.Stack)
+    idle = dict(revision=9, max_inflight=0, inflight=0, pending_shell_jobs=0, active_tool_leases=0)
+    states = iter([idle, {**idle, counter: 1}, idle])
+    calls = []
+    monkeypatch.setattr(stack, "gate", lambda *args: next(states))
+    monkeypatch.setattr(stack, "run", lambda *args: calls.append(args))
+    monkeypatch.setattr(release.time, "sleep", lambda _: calls.append(("wait",)))
+    stack.stop("upgrade")
+    assert calls == [("wait",), ("stop", "edge"), ("stop", "monitor", "api", "scheduler", "worker")]
+
+
+@pytest.mark.parametrize("change,error", [
+    ({"inflight": 1}, TimeoutError),
+    ({"max_inflight": 100}, RuntimeError),
+    ({"revision": 10}, RuntimeError),
+])
+def test_stop_aborts_without_disconnecting_users(monkeypatch, change, error):
+    stack = release.Stack.__new__(release.Stack)
+    idle = dict(revision=9, max_inflight=0, inflight=0, pending_shell_jobs=0, active_tool_leases=0)
+    states = iter([idle, {**idle, **change}])
+    monkeypatch.setattr(stack, "gate", lambda *args: next(states))
+    monkeypatch.setattr(stack, "run", lambda *args: pytest.fail("services stopped before drain"))
+    with pytest.raises(error):
+        stack.stop("upgrade", drain_timeout=0)

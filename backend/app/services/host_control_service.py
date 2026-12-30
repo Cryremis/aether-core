@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import json
 import uuid
 from typing import Any
 
+from app.core.config import settings
 from app.host.registry import host_registry
 from app.schemas.agent import AgentEvent
 from app.schemas.host import (
@@ -178,6 +180,12 @@ class HostControlService:
                 effective_idempotency_key,
             )
             if existing is not None:
+                if settings.clustered:
+                    original = json.loads(existing["request_json"])
+                    if (original.get("message") != message or original.get("reasoning_effort") != reasoning_effort
+                            or original.get("client_message_id") != client_message_id
+                            or original.get("allow_network") != allow_network):
+                        raise RuntimeError("幂等键已对应另一份请求")
                 return {
                     "run_id": existing["run_id"],
                     "conversation_id": conversation_id,
@@ -185,7 +193,7 @@ class HostControlService:
                     "status": existing["status"],
                     "idempotent_replay": True,
                 }
-        if allow_network is not None:
+        if allow_network is not None and not settings.clustered:
             session.allow_network = allow_network
         run_id = await agent_run_service.start_chat_run(
             session,
@@ -193,7 +201,12 @@ class HostControlService:
             client_message_id=client_message_id,
             reasoning_effort=reasoning_effort,
             idempotency_key=effective_idempotency_key,
+            emit_started=settings.clustered,
+            **({"requested_network": allow_network} if settings.clustered else {}),
         )
+        if settings.clustered:
+            return {"run_id": run_id, "conversation_id": conversation_id,
+                    "session_id": session.session_id, "status": "queued"}
         event = AgentEvent(
             type="run_started",
             session_id=session.session_id,

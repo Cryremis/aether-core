@@ -11,6 +11,8 @@ from app.services.session_identity import SessionIdentityConflict
 from fastapi.middleware.cors import CORSMiddleware
 from app.api.lifecycle import AdmissionMiddleware, router as lifecycle_router
 from app.services.lifecycle_service import lifecycle_service
+from app.services.runtime_guard import standalone_lock, validate_cluster
+from app.services.runtime_metrics import metrics
 
 from app.api.routes.agent import router as agent_router
 from app.api.routes.admin_audit import router as admin_audit_router
@@ -42,13 +44,32 @@ from app.services.store import store_service
 
 faulthandler.enable()
 configure_logging()
+if settings.runtime_role not in {"standalone", "api"}:
+    raise RuntimeError("Run cluster workers and scheduler with python -m app.cluster")
+if settings.clustered:
+    validate_cluster()
+else:
+    # 文件描述符随进程退出自动释放。必须在 initialize 的中断恢复之前获得。
+    _database_owner = standalone_lock(store_service._db_path)
 skill_service.ensure_built_in_layout()
 store_service.initialize()
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    async with llm_client.lifespan():
+    async with llm_client.lifespan(), metrics.monitor_loop():
+        if settings.clustered:
+            from app.cluster.database import close_pools
+            from app.cluster.streams import streams
+
+            lifecycle_service.start()
+            try:
+                yield
+            finally:
+                lifecycle_service.stop()
+                await streams.close()
+                close_pools()
+            return
         await agent_run_service.start_background_tasks()
         await workspace_runtime_service.start_background_tasks()
         if settings.scheduler_enabled:

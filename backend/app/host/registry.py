@@ -70,7 +70,7 @@ class HostRegistry:
                 expected_revision=request.tool_refresh_revision,
             )
             if result.changed:
-                session_service.persist(session)
+                session_service.persist_catalog(session)
             return {
                 "session_id": session.session_id,
                 "conversation_id": conversation["conversation_id"],
@@ -113,10 +113,6 @@ class HostRegistry:
                 metadata,
             )
 
-        replace_all_tools = request.tool_update_mode == "replace_all" or (
-            request.tool_update_mode == "replace_all_if_source_missing"
-            and request.tool_source_id not in session.host_tool_collections
-        )
         session_service.attach_host(
             session=session,
             host_name=request.host_name,
@@ -132,7 +128,8 @@ class HostRegistry:
             system_prompts=[_to_dict(item) for item in request.system_prompts],
             apis=[_to_dict(item) for item in request.apis],
             tool_source_id=request.tool_source_id,
-            replace_all_tools=replace_all_tools,
+            replace_all_tools=request.tool_update_mode == "replace_all",
+            replace_if_missing=request.tool_update_mode == "replace_all_if_source_missing",
             tool_refresh_policy=request.tool_refresh_policy,
         )
 

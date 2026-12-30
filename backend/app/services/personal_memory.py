@@ -75,7 +75,7 @@ def configure(subject, flags, session_id=None, temporary=None):
     with store_service._connect() as db:
         db.execute("INSERT OR IGNORE INTO personal_preferences(subject) VALUES(?)", (subject,))
         if "instructions" in flags:
-            db.execute("INSERT OR REPLACE INTO personal_instructions VALUES(?,?)",
+            db.execute("INSERT INTO personal_instructions VALUES(?,?) ON CONFLICT(subject) DO UPDATE SET body=excluded.body",
                        (subject, history_store._encode(flags["instructions"])))
         for key in FLAGS:
             if key in flags:

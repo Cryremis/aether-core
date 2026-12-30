@@ -180,6 +180,8 @@ def test_run_claim_and_terminal_state_are_persisted(tmp_path) -> None:
     assert store_service.renew_schedule_run_lease(run_id, "test-worker", renewed_until)
     assert store_service.get_schedule_run(run_id)["lease_expires_at"] == renewed_until
 
+    with store_service._connect() as conn:
+        conn.execute("UPDATE scheduled_tasks SET last_failure_reason='timed_out' WHERE task_id=?", (task.task_id,))
     finished = store_service.finish_schedule_run(
         str(queued["run_id"]),
         lease_owner="test-worker",
@@ -194,6 +196,7 @@ def test_run_claim_and_terminal_state_are_persisted(tmp_path) -> None:
     assert finished["duration_ms"] is not None
     updated = store_service.get_schedule_task(task.task_id)
     assert updated["last_successful_run_at"] is not None
+    assert updated["last_failure_reason"] is None
     assert updated["consecutive_failure_count"] == 0
 
 
@@ -319,3 +322,24 @@ def test_completed_schedule_at_run_limit_cannot_be_restored(tmp_path) -> None:
         schedule_service.restore(
             task.task_id, identity=ScheduleIdentity(owner_user_id=1)
         )
+
+
+def test_schedule_execution_rechecks_fixed_session_ownership(monkeypatch):
+    from app.services.scheduling.executor import ScheduleExecutor, ScheduleError
+
+    task = dict(target_mode="existing_session", target_session_id="original",
+                platform_id=1, external_user_id="caller")
+    for conversation in (None, dict(platform_id=1, external_user_id="caller", deleted_at="deleted"),
+                         dict(platform_id=2, external_user_id="caller"),
+                         dict(platform_id=1, external_user_id="other")):
+        monkeypatch.setattr(store_service, "get_conversation_by_session", lambda sid: conversation)
+        with pytest.raises(ScheduleError, match="授权"):
+            ScheduleExecutor()._prepare_session(task)
+
+
+def test_schedule_summary_uses_projected_result_and_explains_blocking_input():
+    from app.services.scheduling.executor import ScheduleExecutor
+
+    summary = ScheduleExecutor._result_summary
+    assert summary({"status": "completed", "result": {"content": "done"}}) == "done"
+    assert "人工输入" in summary({"status": "waiting_input"})

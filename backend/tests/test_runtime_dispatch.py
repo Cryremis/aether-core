@@ -1,16 +1,86 @@
 import asyncio
 
+import pytest
+
 from app.runtime.engine import AgentEngine
 from app.services.session_service import session_service
 from app.services.shell_jobs import ShellJobs
 from app.services.tool_result_service import ToolExecutionResult
 from app.services.tool_service import tool_service
-from test_agent_engine import initialize_store
+from test_host_agent_orchestration import initialize_isolated_runtime
 
 
-def initialize_isolated_runtime(tmp_path):
-    session_service._sessions.clear()
-    initialize_store(tmp_path)
+def test_http_chat_reuses_unchanged_capabilities_only(tmp_path, monkeypatch):
+    from app.api.routes import agent
+    from app.schemas.agent import AgentChatRequest
+
+    initialize_isolated_runtime(tmp_path)
+    session = session_service.get_or_create()
+    monkeypatch.setattr(agent, "_ensure_session_access", lambda *_: session)
+    monkeypatch.setattr(agent, "_run_stream", lambda *args: None)
+    applied = []
+
+    async def start(session, message, *, before_admission, **kwargs):
+        applied.append(before_admission is not None)
+        if before_admission:
+            before_admission()
+        return "r"
+
+    monkeypatch.setattr(agent.agent_run_service, "start_chat_run", start)
+
+    async def exercise():
+        for disabled in ([], ["a", "a"], ["a"], []):
+            request = AgentChatRequest(session_id=session.session_id, message="test",
+                                       disabled_capability_ids=disabled)
+            await agent.chat(request, auth=None)
+            assert session.disabled_capability_ids == list(dict.fromkeys(disabled))
+        await agent.chat(AgentChatRequest(session_id=session.session_id, message="test",
+                                          allow_network=not session.allow_network), auth=None)
+
+    asyncio.run(exercise())
+    assert applied == [False, True, False, True, True]
+
+
+def test_reloading_session_does_not_rewrite_unchanged_workspace(tmp_path, monkeypatch):
+    from app.services.store import store_service
+
+    initialize_isolated_runtime(tmp_path)
+    session = session_service.get_or_create()
+    session_service.evict_cached_session(session.session_id)
+    monkeypatch.setattr(store_service, "attach_workspace_session", lambda **kw: pytest.fail("redundant rebind"))
+    restored = session_service.get_or_create(session.session_id)
+    assert restored.workspace_id == session.workspace_id
+
+
+def test_workspace_admission_excludes_jobs_and_maintenance(tmp_path):
+    from app.services.shell_jobs import publish, reserve, workspace_access
+    from app.services.workspace_runtime_service import RuntimeBusyError, WorkspaceRuntimeService
+
+    initialize_isolated_runtime(tmp_path)
+    ws = session_service.get_or_create().workspace_id
+    runtime = WorkspaceRuntimeService()
+
+    async def exercise():
+        async with workspace_access(ws), workspace_access(ws):
+            assert not await asyncio.to_thread(reserve, "blocked", "owner", ws)
+            with pytest.raises(RuntimeBusyError):
+                await runtime.collect_runtime(ws, reason="test")
+        async with workspace_access(ws, maintenance=True):
+            with pytest.raises(RuntimeBusyError):
+                async with workspace_access(ws):
+                    pytest.fail("foreground admitted during maintenance")
+            assert not reserve("blocked", "owner", ws)
+        assert reserve("job", "owner", ws)
+        with pytest.raises(RuntimeBusyError):
+            await runtime.delete_runtime(ws, reason="test")
+        with pytest.raises(RuntimeBusyError):
+            async with workspace_access(ws):
+                pytest.fail("foreground admitted during job")
+        assert publish("job", "completed", 0, "")
+        async with workspace_access(ws, maintenance=True):
+            pass
+
+    asyncio.run(exercise())
 
 
 def test_discovery_reuses_round_without_revalidation(tmp_path, monkeypatch):
@@ -53,6 +123,44 @@ def test_parallel_reads_overlap_and_isolate_failure(tmp_path, monkeypatch):
 
     asyncio.run(exercise())
 
+
+def test_job_isolation_output_and_cancel(tmp_path):
+    from app.services.shell_jobs import identity, reserve, publish, poll
+    initialize_isolated_runtime(tmp_path)
+    session = session_service.get_or_create()
+    other = session_service.get_or_create()
+    assert reserve("sample", identity(session), session.workspace_id)
+    assert publish("sample", "running", 5, "hello")
+    args = {"job_id": "sample", "yield_time_ms": 0}
+    denied = asyncio.run(ShellJobs().handle(other, args))
+    assert denied.error.code == "JOB_UNAVAILABLE"
+    read = asyncio.run(ShellJobs().handle(session, args))
+    assert read.data["output"] == "hello"
+    jobs = asyncio.run(ShellJobs().handle(session, {"list_jobs": True}))
+    assert jobs.data["jobs"][0]["job_id"] == "sample"
+    assert not asyncio.run(ShellJobs().handle(other, {"list_jobs": True})).data["jobs"]
+    asyncio.run(ShellJobs().handle(session, dict(args, cancel=True)))
+    assert not publish("sample", "running", 5, "hello")
+    publish("sample", "cancelled", 5, "hello")
+    assert asyncio.run(ShellJobs().handle(session, args)).status == "aborted"
+    assert not publish("sample", "completed", 0, "")
+
+
+def test_detached_executor_and_reopened_handle(tmp_path, monkeypatch):
+    import sys
+    from app.core.config import settings
+
+    initialize_isolated_runtime(tmp_path)
+    session = session_service.get_or_create()
+    monkeypatch.setattr(settings, "sandbox_executor", "local")
+    monkeypatch.setenv("SANDBOX_LOCAL_ENABLED", "true")
+    args = {"command": "echo resumed", "yield_time_ms": 0,
+            "shell": "powershell" if sys.platform == "win32" else "bash"}
+    receipt = asyncio.run(ShellJobs().handle(session, args))
+    key = receipt.data["job_id"]
+    result = asyncio.run(ShellJobs().handle(session, {"job_id": key, "yield_time_ms": 15000, "cursor": 1000}))
+    assert result.kind == "shell.executed", result
+    assert "resumed" in result.data["stdout"]
 
 
 def test_round_orders_history_and_serializes_barriers(tmp_path, monkeypatch):
@@ -99,56 +207,7 @@ def test_round_orders_history_and_serializes_barriers(tmp_path, monkeypatch):
     assert len([e for e in events if e["type"] == "tool_finished"]) == 4
 
 
-def test_job_isolation_output_and_cancel(tmp_path):
-    from app.services.shell_jobs import identity, reserve, publish
-    initialize_isolated_runtime(tmp_path)
-    session = session_service.get_or_create()
-    other = session_service.get_or_create()
-    assert reserve("sample", identity(session), session.workspace_id)
-    assert publish("sample", "running", 5, "hello")
-    args = {"job_id": "sample", "yield_time_ms": 0}
-    denied = asyncio.run(ShellJobs().handle(other, args))
-    assert denied.error.code == "JOB_UNAVAILABLE"
-    assert asyncio.run(ShellJobs().handle(session, args)).data["output"] == "hello"
-    jobs = asyncio.run(ShellJobs().handle(session, {"list_jobs": True}))
-    assert jobs.data["jobs"][0]["job_id"] == "sample"
-    assert not asyncio.run(ShellJobs().handle(other, {"list_jobs": True})).data["jobs"]
-    asyncio.run(ShellJobs().handle(session, dict(args, cancel=True)))
-    assert not publish("sample", "running", 5, "hello")
-    publish("sample", "cancelled", 5, "hello")
-    assert asyncio.run(ShellJobs().handle(session, args)).status == "aborted"
-    assert not publish("sample", "completed", 0, "")
-
-
-def test_resource_barriers_and_cancellation():
-    from app.services.resource_guard import Admission, Claim
-
-    async def exercise():
-        admission = Admission()
-        read = Claim(1, "task", "1", False)
-        write = Claim(1, "task", "1", True)
-        async def enter(claim):
-            async with admission.hold(claim):
-                return True
-        async with admission.hold(read):
-            assert await enter(Claim(1, "task", "1", False))
-            assert await enter(Claim(1, "task", "2", True))
-            assert await enter(Claim(2, "task", None, True))
-            waiting = asyncio.create_task(enter(write))
-            await asyncio.sleep(0)
-            assert not waiting.done()
-            later = asyncio.create_task(enter(Claim(1, "task", None, False)))
-            await asyncio.sleep(0)
-            assert not later.done()
-            waiting.cancel()
-            await asyncio.gather(waiting, return_exceptions=True)
-            assert await asyncio.wait_for(later, 1)
-        assert not admission.claims
-
-    asyncio.run(exercise())
-
-
-def test_discovery_provider_validation(tmp_path, monkeypatch):
+def test_provider_requires_explicit_capability_and_preserves_validation(tmp_path, monkeypatch):
     initialize_isolated_runtime(tmp_path)
     session = session_service.get_or_create()
     session.host_tools = [
@@ -173,6 +232,23 @@ def test_discovery_provider_validation(tmp_path, monkeypatch):
     assert asyncio.run(lookup("search", "a" * 11)).error.code == "TOOL_ARGUMENTS_INVALID"
     assert asyncio.run(lookup("search", "abc")).status == "success"
     assert seen == [("search", {"query": "abc"})]
+
+
+def test_resource_lease_conflict_matrix(tmp_path):
+    from app.services.resource_guard import _change, contract
+    initialize_isolated_runtime(tmp_path)
+    session = session_service.get_or_create()
+    def spec(key, read=True):
+        tags = ["resource:record:id"] + (["execution:parallel-read"] if read else [])
+        return contract(session, {"tags": tags}, {"id": key})
+    assert _change("claim", spec(1), "one")
+    assert _change("claim", spec("1"), "two")
+    assert not _change("claim", spec(1, False), "write")
+    assert _change("claim", spec(2, False), "independent")
+    assert not _change("claim", spec(None), "all")
+    assert _change("renew", spec(1), "one")
+    assert _change("release", spec(1), "one")
+    assert not _change("renew", spec(1), "one")
 
 
 def test_dynamic_catalog_only_invalidates_request_tail(tmp_path):

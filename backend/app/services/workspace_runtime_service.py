@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import logging
 import os
 import shlex
 import shutil
@@ -11,6 +12,7 @@ from collections import defaultdict
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from functools import wraps
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -29,7 +31,7 @@ from app.services.lifecycle_service import lifecycle_service
 SandboxOutputCallback = Callable[[str, str], Awaitable[None]]
 
 
-@dataclass(frozen=True)
+@dataclass
 class RuntimeBusyError(RuntimeError):
     workspace_id: str
     summary: str
@@ -40,7 +42,7 @@ class RuntimeBusyError(RuntimeError):
         return self.summary
 
 
-@dataclass(frozen=True)
+@dataclass
 class RuntimeStartError(RuntimeError):
     workspace_id: str
     summary: str
@@ -48,6 +50,22 @@ class RuntimeStartError(RuntimeError):
 
     def __str__(self) -> str:
         return self.summary
+
+
+def _node_slot(function):
+    @wraps(function)
+    async def guarded(self, workspace, *args, **kwargs):
+        if not settings.clustered:
+            return await function(self, workspace, *args, **kwargs)
+        try:
+            await asyncio.wait_for(self._command_slots.acquire(), settings.sandbox_runtime_busy_wait_seconds)
+        except TimeoutError:
+            raise RuntimeBusyError(workspace.workspace_id, "节点沙箱并发已满", {}) from None
+        try:
+            return await function(self, workspace, *args, **kwargs)
+        finally:
+            self._command_slots.release()
+    return guarded
 
 
 class WorkspaceRuntimeService:
@@ -60,6 +78,8 @@ class WorkspaceRuntimeService:
         self._active_commands: defaultdict[str, int] = defaultdict(int)
         self._running_commands: defaultdict[str, int] = defaultdict(int)
         self._gc_task: asyncio.Task[None] | None = None
+        self._gc_cursor = ""
+        self._command_slots = asyncio.Semaphore(settings.runtime_sandbox_slots)
         self._host_dns_servers_cache: tuple[str, ...] | None = None
         self._host_dns_lock = asyncio.Lock()
 
@@ -79,6 +99,7 @@ class WorkspaceRuntimeService:
         self._gc_task = None
 
     @lifecycle_service.admitted("sandbox_commands")
+    @_node_slot
     async def run_shell(
         self,
         workspace: SandboxWorkspace,
@@ -91,9 +112,14 @@ class WorkspaceRuntimeService:
         run_id: str | None = None,
         output_callback: SandboxOutputCallback | None = None,
     ) -> SandboxCommandResult:
-        from app.services.shell_jobs import workspace_busy
-        if session is not None and await asyncio.to_thread(workspace_busy, workspace.workspace_id):
-            raise RuntimeBusyError(workspace.workspace_id, "工作区后台任务尚未结束，请续读或取消", {})
+        from app.services.shell_jobs import workspace_access
+        async with workspace_access(workspace.workspace_id):
+            return await self._run_admitted(workspace, command=command, shell=shell,
+                timeout_seconds=timeout_seconds, allow_network_recovery=allow_network_recovery,
+                session=session, run_id=run_id, output_callback=output_callback)
+
+    async def _run_admitted(self, workspace, *, command, shell, timeout_seconds,
+                            allow_network_recovery, session, run_id, output_callback):
         workspace_id = workspace.workspace_id
         lock = self._locks[workspace_id]
         self._active_commands[workspace_id] += 1
@@ -152,15 +178,15 @@ class WorkspaceRuntimeService:
 
     async def rebuild_runtime(self, workspace: SandboxWorkspace, *, reason: str) -> dict[str, Any]:
         workspace_id = workspace.workspace_id
-        from app.services.shell_jobs import workspace_busy
-        if self._active_commands.get(workspace_id, 0) > 0 or await asyncio.to_thread(workspace_busy, workspace_id):
+        if self._active_commands.get(workspace_id, 0) > 0:
             raise RuntimeBusyError(
                 workspace_id=workspace_id,
                 summary="Workspace 仍有命令执行中，不能重建 runtime。",
                 runtime=store_service.get_workspace_runtime(workspace_id) or {"workspace_id": workspace_id},
             )
+        from app.services.shell_jobs import workspace_access
         lock = self._locks[workspace_id]
-        async with lock:
+        async with workspace_access(workspace_id, maintenance=True), lock:
             current = await self.refresh_runtime(workspace_id)
             previous_generation = int(current.get("generation") or 0)
             previous_status = str(current.get("status") or "missing")
@@ -226,7 +252,7 @@ class WorkspaceRuntimeService:
 
     async def list_runtimes(self, *, refresh: bool = True) -> list[dict[str, Any]]:
         items = store_service.list_workspace_runtimes()
-        if not refresh:
+        if not refresh or settings.clustered:
             return items
         refreshed: list[dict[str, Any]] = []
         for item in items:
@@ -240,6 +266,8 @@ class WorkspaceRuntimeService:
 
     async def refresh_runtime(self, workspace_id: str) -> dict[str, Any]:
         record = store_service.get_workspace_runtime(workspace_id)
+        if settings.clustered and not await asyncio.to_thread(self._owns_workspace, workspace_id):
+            return record or {"workspace_id": workspace_id, "status": "missing"}
         if record is None:
             return {
                 "workspace_id": workspace_id,
@@ -312,13 +340,20 @@ class WorkspaceRuntimeService:
         return record
 
     async def collect_runtime(self, workspace_id: str, *, reason: str) -> dict[str, Any] | None:
+        from app.services.shell_jobs import workspace_access
         lock = self._locks[workspace_id]
-        async with lock:
-            return await self._collect_locked(workspace_id, reason=reason)
+        try:
+            async with workspace_access(workspace_id, maintenance=True), lock:
+                return await self._collect_locked(workspace_id, reason=reason)
+        except RuntimeBusyError:
+            if reason in {"idle_ttl_expired", "max_age_expired"}:
+                return None
+            raise
 
     async def delete_runtime(self, workspace_id: str, *, reason: str) -> None:
+        from app.services.shell_jobs import workspace_access
         lock = self._locks[workspace_id]
-        async with lock:
+        async with workspace_access(workspace_id, maintenance=True), lock:
             await self._collect_locked(workspace_id, reason=reason)
             store_service.delete_workspace_runtime(workspace_id)
 
@@ -326,9 +361,23 @@ class WorkspaceRuntimeService:
         root = Path(str(runtime.get("workspace_root") or "")) / "metadata"
         return any((root / name).exists() for name in ("workspace_sync_failed.json", "workspace_sync_pending.json"))
 
+    @staticmethod
+    def _owns_workspace(workspace_id):
+        if settings.runtime_role != "worker" or not settings.runtime_node_id:
+            return False
+        with store_service._connect() as conn:
+            return bool(conn.execute("SELECT 1 FROM workspace_nodes WHERE workspace_id=? AND node_id=?",
+                                     (workspace_id, settings.runtime_node_id)).fetchone())
+
+    async def _require_node(self, workspace_id):
+        if settings.clustered and not await asyncio.to_thread(self._owns_workspace, workspace_id):
+            raise RuntimeBusyError(workspace_id, "只能由工作区所属执行节点操作容器", {})
+
     async def collect_expired_runtimes(self) -> None:
         now = self._now()
-        items = store_service.list_workspace_runtimes()
+        items = await asyncio.to_thread(store_service.expiring_workspace_runtimes, now.isoformat(), self._gc_cursor)
+        # 未同步或长期占用的工作区仍须保留，但不能让它们永久阻塞后续页。
+        self._gc_cursor = str(items[-1]["workspace_id"]) if len(items) == 512 else ""
         for item in items:
             if self._has_unsynced_files(item):
                 continue
@@ -340,7 +389,7 @@ class WorkspaceRuntimeService:
             from app.services.shell_jobs import workspace_busy
             if await asyncio.to_thread(workspace_busy, workspace_id):
                 continue
-            if store_service.workspace_has_active_work(workspace_id):
+            if await asyncio.to_thread(store_service.workspace_has_active_work, workspace_id):
                 continue
             idle_expires_at = self._parse_dt(item.get("idle_expires_at"))
             max_expires_at = self._parse_dt(item.get("max_expires_at"))
@@ -376,10 +425,11 @@ class WorkspaceRuntimeService:
                         await asyncio.to_thread(shared_skill_service.collect_garbage)
                         await asyncio.to_thread(market_skill_workspace.collect_garbage)
             except Exception:
-                pass
+                logging.getLogger(__name__).exception("Workspace GC failed")
             await asyncio.sleep(max(30, settings.sandbox_runtime_gc_interval_seconds))
 
     async def _ensure_runtime_locked(self, workspace: SandboxWorkspace) -> dict[str, Any]:
+        await self._require_node(workspace.workspace_id)
         current = await self.refresh_runtime(workspace.workspace_id)
         marker = workspace.metadata_dir / "workspace_sync_failed.json"
         pending = workspace.metadata_dir / "workspace_sync_pending.json"
@@ -454,8 +504,9 @@ class WorkspaceRuntimeService:
 
     async def ensure_runtime(self, workspace: SandboxWorkspace) -> dict[str, Any]:
         """为需要持久双向进程的能力显式准备会话 runtime。"""
+        from app.services.shell_jobs import workspace_access
         lock = self._locks[workspace.workspace_id]
-        async with lock:
+        async with workspace_access(workspace.workspace_id, maintenance=True), lock:
             return await self._ensure_runtime_locked(workspace)
 
     @asynccontextmanager
@@ -466,6 +517,7 @@ class WorkspaceRuntimeService:
             yield
 
     async def _create_runtime_locked(self, workspace: SandboxWorkspace, *, generation: int) -> dict[str, Any]:
+        await self._require_node(workspace.workspace_id)
         docker_binary = self._require_docker_binary()
         conversation = store_service.get_conversation_by_session(workspace.owner_session_id) or {}
         baseline_root = shared_skill_service.pin_baseline(workspace)
@@ -634,6 +686,7 @@ class WorkspaceRuntimeService:
         record = store_service.get_workspace_runtime(workspace_id)
         if record is None:
             return None
+        await self._require_node(workspace_id)
         if self._has_unsynced_files(record):
             raise RuntimeBusyError(workspace_id, "同步尚未完成，保留容器以避免丢失会话文件。", record)
         container_name = str(record.get("container_name") or "")
@@ -1215,7 +1268,7 @@ class WorkspaceRuntimeService:
             self._host_dns_servers_cache = None
             self._running_commands[workspace.workspace_id] -= 1
             try:
-                return await self.run_shell(
+                return await self._run_admitted(
                     workspace,
                     command=command,
                     shell=shell,

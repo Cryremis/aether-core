@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import ast
 import copy
-import threading
-from functools import cached_property, lru_cache
+from functools import cached_property
 import inspect
+import threading
+from functools import lru_cache
 import json
 import re
 import hashlib
@@ -54,6 +55,22 @@ SUBAGENT_TOOL_NAMES = {
     "subagent_get_result",
 }
 
+_tls_lock = threading.Lock()
+
+
+@lru_cache(maxsize=1)
+def _trusted_context():
+    return httpx.create_ssl_context()
+
+
+def _host_tls():
+    # 仅共享系统信任配置。请求客户端、凭证和 cookies 仍按调用隔离。
+    if not settings.http_client_ssl_verify:
+        return False
+    with _tls_lock:
+        return _trusted_context()
+
+
 TIMEOUT_SECONDS_PROPERTY = "timeout_seconds"
 
 
@@ -69,21 +86,6 @@ class ToolCatalogSnapshot:
     @cached_property
     def functions(self):
         return MappingProxyType({item["function"]["name"]: item["function"] for item in self.schemas})
-
-
-_tls_lock = threading.Lock()
-
-
-@lru_cache(maxsize=1)
-def _trusted_context():
-    return httpx.create_ssl_context()
-
-
-def _host_tls():
-    if not settings.http_client_ssl_verify:
-        return False
-    with _tls_lock:
-        return _trusted_context()
 
 
 def _is_absolute_url(value: str) -> bool:
@@ -478,14 +480,14 @@ class ToolService:
 
         self._registry.register(
             "sandbox_shell",
-            "在受限容器沙箱内执行命令。指定 yield_time_ms 可提前返回，传 job_id、cursor 续读或 cancel 停止，list_jobs=true 找回句柄。",
+            "在受限容器沙箱内执行命令，支持 bash 与 powershell。可指定 yield_time_ms 提前返回，随后只传 job_id、cursor 续读或 cancel 停止。完成结果保留一天。用 list_jobs=true 找回当前会话的任务句柄。",
             {
                 "properties": {
                     "job_id": {"type": "string", "minLength": 1},
+                    "list_jobs": {"type": "boolean", "const": True},
                     "yield_time_ms": {"type": "integer", "minimum": 0, "maximum": 20000},
                     "cursor": {"type": "integer", "minimum": 0},
                     "cancel": {"type": "boolean"},
-                    "list_jobs": {"type": "boolean", "const": True},
                     "command": {"type": "string"},
                     "shell": {"type": "string", "enum": ["powershell", "bash"]},
                     "timeout_seconds": {"type": "integer", "minimum": 1},
@@ -1545,10 +1547,13 @@ class ToolService:
                 )
             if tool_name == "sandbox_shell":
                 from app.services.shell_jobs import shell_jobs, failure
-                if "job_id" in arguments or arguments.get("list_jobs") or "yield_time_ms" in arguments:
+                if arguments.get("list_jobs") and not (set(arguments) - {"list_jobs", "timeout_seconds"}):
                     return await shell_jobs.handle(session, arguments)
-                if "command" not in arguments or "cancel" in arguments or "cursor" in arguments:
-                    return failure("JOB_ARGUMENTS", "启动时传 command，续读或取消时传 job_id")
+                resume = "job_id" in arguments
+                if resume == ("command" in arguments) or (not resume and ("cancel" in arguments or "cursor" in arguments)):
+                    return failure("JOB_ARGUMENTS", "启动时传 command，续读时仅传 job_id 和可选的 cursor、cancel、yield_time_ms")
+                if resume or "yield_time_ms" in arguments:
+                    return await shell_jobs.handle(session, arguments)
                 return await self._handle_sandbox_shell(
                     session,
                     arguments,
