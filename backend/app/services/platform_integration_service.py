@@ -255,6 +255,8 @@ class PlatformIntegrationService:
                   title: "AetherCore",
                   subtitle: "嵌入式工作台",
                   credentials: "include",
+                  // Optional side-by-side workspace. Replace #root with your app container.
+                  // companion: {{ dockTarget: "#root", layout: "dock", minContentWidth: 760 }},
                   assistantPreview: {{
                     enabled: true,
                     proactive: {{ enabled: true }}
@@ -281,6 +283,8 @@ class PlatformIntegrationService:
                   title: "AetherCore",
                   subtitle: "嵌入式工作台",
                   credentials: "omit",
+                  // Optional side-by-side workspace. Replace #root with your app container.
+                  // companion: {{ dockTarget: "#root", layout: "dock", minContentWidth: 760 }},
                   assistantPreview: {{
                     enabled: true,
                     proactive: {{ enabled: true }}
@@ -332,6 +336,8 @@ class PlatformIntegrationService:
                     title: "AetherCore",
                     subtitle: "匿名访客工作台",
                     credentials: "include",
+                    // Optional side-by-side workspace. Replace #root with your app container.
+                    // companion: {{ dockTarget: "#root", layout: "dock", minContentWidth: 760 }},
                     assistantPreview: {{
                       enabled: true,
                       proactive: {{ enabled: true }}
@@ -384,6 +390,8 @@ class PlatformIntegrationService:
                     title: "AetherCore",
                     subtitle: "匿名访客工作台",
                     credentials: "omit",
+                    // Optional side-by-side workspace. Replace #root with your app container.
+                    // companion: {{ dockTarget: "#root", layout: "dock", minContentWidth: 760 }},
                     assistantPreview: {{
                       enabled: true,
                       proactive: {{ enabled: true }}

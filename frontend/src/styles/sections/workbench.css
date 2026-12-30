@@ -4711,3 +4711,72 @@ details[open]::details-content {
 .mcp-json-import[open] label {
   margin-top: 8px;
 }
+
+/* 同时使用新工作台与宿主适配器时，两端共用一条导航栏。 */
+.top-nav.companion-header {
+  height: 52px;
+  min-height: 52px;
+  box-sizing: border-box;
+  padding: 0 10px 0 12px;
+  gap: 8px;
+}
+.companion-header .nav-left { flex: 1; min-width: 0; gap: 6px; }
+.companion-header .nav-trigger { margin: 0; }
+.companion-header .session-badge {
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  padding: 0;
+  border: none;
+  color: var(--text-primary);
+  background: none;
+  border-radius: 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.companion-controls { display: flex; gap: 2px; align-items: center; }
+.companion-header .icon-button {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  color: var(--text-secondary);
+}
+.companion-header .icon-button svg { width: 18px; height: 18px; }
+.companion-header .companion-preferences {
+  width: auto;
+  gap: 5px;
+  padding: 0 8px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.companion-header .companion-shortcuts { position: relative; }
+.companion-shortcuts[data-unread="true"]::before {
+  position: absolute;
+  right: 2px;
+  top: 2px;
+  content: "";
+  width: 7px;
+  height: 7px;
+  background: #11b88e;
+  border-radius: 50%;
+}
+#companion-options:not(:popover-open) { display: none; }
+#companion-options:popover-open {
+  position: fixed;
+  inset: 48px 12px auto auto;
+  margin: 0;
+  padding: 10px;
+  gap: 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  background: var(--bg-sidebar);
+  color: var(--text-primary);
+  border: 1px solid var(--border-color);
+  border-radius: 12px;
+  box-shadow: 0 8px 28px rgba(15, 23, 42, 0.12);
+  max-width: calc(100vw - 24px);
+}

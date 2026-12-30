@@ -51,6 +51,40 @@ window.mountAetherCore({
 });
 ```
 
+## Companion and side-by-side mode
+
+Use the current adapter and embedded workbench together. To enable the companion, add these options to the existing mount call.
+
+```js
+const assistant = window.mountAetherCore({
+  ...existingOptions,
+  getUserId: () => currentUser.id,
+  assistantPreview: { enabled: true },
+  companion: {
+    dockTarget: "#root",
+    layout: "dock",
+    minContentWidth: 760,
+    // lockLayout: true,
+    // selectionRoot: "main",
+  },
+});
+
+assistant.setSurface({
+  title: "Documents",
+  actions: [{ id: "explain", label: "Explain", prompt: "Explain this document." }],
+});
+```
+
+- Choose a resizable app container outside the embed root. On wide screens the adapter reserves space by setting its inline width. Closing or destroying restores the original width. Missing targets and small viewports fall back to an overlay. Set `layout` to `"drawer"` to prefer an overlay. Set `lockLayout` to enforce the host preference where space permits.
+- Call `setSurface` after navigation. For asynchronous suggestions, pass a plain-text `message` while loading, then update `actions` with reviewed text prompts. Optional `heading`, `refresh` and `refreshLabel` customize the list and retry control. Hosts own the recommendation source, cancellation and freshness. Never bind model output as an executable callback. Up to three shortcuts can prefill text or supply a host-controlled `invoke` callback. `compose(text, { label, text })` prepares a message with an optional removable quote. Sending uses the bound workbench session and requires a matching frame, origin and session. An unconfirmed send keeps the input for review.
+- Selection is local to the host document. Mark sensitive regions with `data-ac-private`, restrict the eligible container with `selectionRoot` or disable via `selection: false`. The user chooses a selection and sends it explicitly. Form controls and editable content are excluded.
+- Use `presentResult({ id, title, text, evidence, quiet: true, actions })` for asynchronous results. Use stable IDs and plain text. Only the host should define callbacks. Quiet results do not open the panel. Supply `setBackgroundStatus(text)` for progress and clear it with an empty string.
+- Additional `companion.preferences` entries accept `{ key, label, initial, choices: [{ value, label }] }`. Read with `getPreference(key)` and listen via `companion.onPreference(key, value)`. Layout, width and preferences use browser storage scoped to platform and user. Destroy on logout before mounting for another account. Omit `companion` to retain the original launcher.
+
+### Server-side snapshot analysis
+
+An authenticated host backend can POST JSON `{ "instruction": "Summarize the failure", "evidence": "..." }` to `/api/v1/host/analyze` with the existing `X-Aether-Platform-Secret` header. Keep this credential on the server. Authorize the reader, redact sensitive input, deduplicate requests and set retry policy in the host. The endpoint uses the platform's model configuration with a 60-second model timeout. It creates no conversation or workspace and supplies no agent tools. Limits are 2,000 instruction characters and 16,000 evidence characters. Read plain text from `data.content`. Treat the result as untrusted and require explicit confirmation for changes.
+
 ## Maintainer Notes
 
 - Keep this adapter framework-neutral. Host products should configure it through `window.mountAetherCore(...)`, not by editing the adapter.

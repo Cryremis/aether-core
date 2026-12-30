@@ -217,3 +217,10 @@ class HostWorkspaceSummary(BaseModel):
     updated_at: str
     members: list[HostWorkspaceMember] = Field(default_factory=list)
     runtime: dict[str, Any] | None = None
+
+
+class HostAnalysisRequest(BaseModel):
+    """单次只读分析。宿主负责授权、裁剪与脱敏。"""
+
+    instruction: str = Field(min_length=1, max_length=2000)
+    evidence: str = Field(min_length=1, max_length=16000)

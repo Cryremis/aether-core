@@ -296,3 +296,21 @@ test("opening the workbench defers but does not consume a proactive prompt", () 
     instance.destroy();
   }
 });
+
+test("only the active workbench frame at the configured origin can signal readiness", () => {
+  const fixture = createFixture();
+  const instance = new fixture.AetherCoreEmbed({});
+  const received = [];
+  instance.companion = { message: (...args) => received.push(args) };
+  const event = {
+    source: fixture.frameWindow,
+    origin: "https://agent.example",
+    data: { source: "aethercore-workbench", type: "aethercore:ready", payload: { session_id: "s" } },
+  };
+  instance.handleWorkbenchMessage({ ...event, origin: "https://other.example" });
+  instance.handleWorkbenchMessage({ ...event, origin: "" });
+  instance.handleWorkbenchMessage({ ...event, source: {} });
+  instance.handleWorkbenchMessage(event);
+  assert.deepEqual(received, [["aethercore:ready", { session_id: "s" }]]);
+  instance.destroy();
+});

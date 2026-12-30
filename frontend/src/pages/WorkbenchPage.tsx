@@ -1,3 +1,5 @@
+import { useCompanionHeader } from "./workbench/useCompanionHeader";
+import { useQuickMessages } from "./workbench/useQuickMessages";
 import { applyTimeline, fromTranscriptMessages } from "./workbench/transcript";
 import { samplingFromForm, loadAdvancedSampling } from "../api/llmOptions";
 // frontend/src/pages/WorkbenchPage.tsx
@@ -1400,6 +1402,7 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
     userText: string,
     skipAddUserBubble = false,
     pendingUserBubble?: { id: string; content: string },
+    quick?: { id: string; received: () => void },
   ) => {
     if (!userText) return;
     if (toolRefreshRef.current && toolRefreshRef.current === mainSessionId) return false;
@@ -1413,7 +1416,7 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
     
     const roundStartTime = Date.now();
     const assistantId = `assistant-${roundStartTime}`;
-    const primaryClientMessageId = `client-user-${roundStartTime}-${randomIdSegment()}`;
+    const primaryClientMessageId = quick?.id || `client-user-${roundStartTime}-${randomIdSegment()}`;
 
     let effectiveSessionId = sessionId || localSessionId;
     const wasNewSession = isNewSession && !effectiveSessionId;
@@ -1507,7 +1510,11 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
         return;
       }
       const handleEvent = buildEventProcessor(assistantId, effectiveSessionId, eventRefs);
-      await streamChat(effectiveSessionId, userText, allowNetwork, handleEvent, abortController.signal, {
+      const receive: typeof handleEvent = (...args) => {
+        quick?.received();
+        return handleEvent(...args);
+      };
+      await streamChat(effectiveSessionId, userText, allowNetwork, receive, abortController.signal, {
         clientMessageId: skipAddUserBubble && pendingUserBubble
           ? pendingUserBubble.id
           : primaryClientMessageId,
@@ -1955,7 +1962,27 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
     }
   };
 
+  const { state: companionHeader, send: headerAction } = useCompanionHeader(isEmbedMode ? embedHostOrigin : "");
+  const hasWorkbenchOptions = !!(contextStatus || !themeLocked || (inferenceTelemetry && activeSessionId));
+  const closeHeaderOptions = () => {
+    if (companionHeader) document.getElementById("companion-options")?.hidePopover?.();
+  };
   const currentToolRefresh = refreshingTools === mainSessionId;
+  useQuickMessages(isEmbedMode, embedHostOrigin, mainSessionId, loading, (text, id, acknowledge) => {
+    if (isSubagentView || composerDisabled || toolRefreshRef.current || pendingElicitationRequest?.blocking) {
+      acknowledge(false, "请打开工作台确认当前状态");
+      return;
+    }
+    if (isStreamingRef.current) {
+      void handleSend(text);
+      acknowledge(true, "消息已排队");
+      return;
+    }
+    void handleSend(text, false, undefined, { id, received: () => acknowledge(true, "已发送") })
+      .then(() => acknowledge(false, "未确认送达，请核对会话"))
+      .catch(() => acknowledge(false, "发送失败，请查看工作台"));
+  });
+
   const busyCommandReason = displayedBusy || pendingElicitationRequest?.blocking
     ? "请等待当前任务结束"
     : undefined;
@@ -2209,22 +2236,44 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
             <span className="drag-over-hint">{draggedNames.length > 1 ? `松开以添加 ${draggedNames.length} 个文件到工作区` : "松开以上传文件到工作区"}</span>
           </div>
         ) : null}
-        <header className="top-nav">
+        <header className={companionHeader ? "top-nav companion-header" : "top-nav"}>
           <div className="nav-left">
-            <button className="icon-button subtle nav-trigger" onClick={() => setIsSidebarOpen(!isSidebarOpen)}>
+            <button className="icon-button subtle nav-trigger" title="会话与文件" aria-label="会话与文件" aria-expanded={isSidebarOpen} onClick={() => setIsSidebarOpen(!isSidebarOpen)}>
               {isSidebarOpen ? <Icons.SidebarClose /> : <Icons.Menu />}
             </button>
-            <span className="session-badge">
+            <span className="session-badge" title={companionHeader?.page || mainSessionId || ""} style={isEmbedMode && !companionHeader ? {
+              fontFamily: "inherit", maxWidth: "45vw", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap",
+            } : undefined}>
               {isSubagentView
                 ? `子代理 · ${activeSubagentName || activeSubagentSessionId}`
                 : isNewSession && !sessionId && !localSessionId
                   ? t("workbench.session.new")
+                  : isEmbedMode ? conversations.find(item => item.session_id === mainSessionId)?.title || "当前会话"
                   : `Session ID: ${sessionId || localSessionId || t("workbench.session.initializing")}`}
             </span>
           </div>
-          <div className="nav-right">
+          {companionHeader && <div className="companion-controls">
+            <button type="button" data-companion-action className="icon-button subtle companion-shortcuts"
+              data-unread={companionHeader.unread} aria-expanded={companionHeader.expanded}
+              aria-label={companionHeader.unread ? "查看新的分析结果" : "建议与快速提问"}
+              title={companionHeader.unread ? "查看新的分析结果" : "建议与快速提问"}
+              onClick={() => headerAction("quick")}><Icons.Zap /></button>
+            <button type="button" className="icon-button subtle" title="助手偏好设置" aria-label="助手偏好设置"
+              data-companion-action={hasWorkbenchOptions ? undefined : "settings"}
+              popoverTarget={hasWorkbenchOptions ? "companion-options" : undefined}
+              onClick={() => !hasWorkbenchOptions && headerAction("settings")}><Icons.Sliders /></button>
+            <button type="button" className="icon-button subtle" title="关闭工作台" aria-label="关闭工作台"
+              onClick={() => headerAction("close")}><Icons.Close /></button>
+          </div>}
+          <div className="nav-right" id={companionHeader ? "companion-options" : undefined}
+            popover={companionHeader ? "auto" : undefined}>
+            {companionHeader && <button type="button" className="icon-button subtle companion-preferences"
+              onClick={() => {
+                closeHeaderOptions();
+                headerAction("settings");
+              }}><Icons.Sliders />助手偏好</button>}
             {inferenceTelemetry && activeSessionId && <button type="button" className="inference-trigger"
-              onClick={() => setInferenceSessionId(activeSessionId)}>
+              onClick={() => { closeHeaderOptions(); setInferenceSessionId(activeSessionId); }}>
               <Icons.Activity />{language === "en-US" ? "Diagnostics" : "推理诊断"}
             </button>}
             {!themeLocked ? (
@@ -2237,7 +2286,7 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
                 <span>{theme === "system" ? "auto" : theme}</span>
               </button>
             ) : null}
-            <ContextStatusPill contextStatus={contextStatus} onOpenLlmConfig={() => void openLlmDialog()} />
+            <ContextStatusPill contextStatus={contextStatus} onOpenLlmConfig={() => { closeHeaderOptions(); void openLlmDialog(); }} />
           </div>
         </header>
 

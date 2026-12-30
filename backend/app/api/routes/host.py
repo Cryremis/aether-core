@@ -12,6 +12,7 @@ from app.core.config import settings
 from app.host.registry import host_registry
 from app.schemas.common import ApiResponse
 from app.schemas.host import (
+    HostAnalysisRequest,
     HostBindRequest,
     HostCompactRequest,
     HostConversationCreateRequest,
@@ -83,6 +84,23 @@ def get_public_embed_loader() -> FileResponse:
         filename="aethercore-embed.js",
         headers={"Cache-Control": "no-cache"},
     )
+
+
+@router.post("/analyze")
+async def analyze_snapshot(
+    request: HostAnalysisRequest,
+    platform: dict = Depends(require_platform_secret),
+) -> ApiResponse:
+    """独立模型请求，不创建工作区、对话或工具执行环境。"""
+    from app.services.host_analysis import analyze
+    try:
+        content = await analyze(int(platform["platform_id"]), request)
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(504, detail="分析超时") from exc
+    except Exception as exc:
+        logger.warning("Host analysis failed platform=%s type=%s", platform["platform_id"], type(exc).__name__)
+        raise HTTPException(502, detail="分析暂不可用") from exc
+    return ApiResponse(data={"content": content}, message="分析完成")
 
 
 @router.post("/bind")
