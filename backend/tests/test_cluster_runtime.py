@@ -961,9 +961,11 @@ with TestClient(app) as client:
                     AND checkpoint->>'boundary'='before_model'""", (interrupted,)).fetchone()
 
         wait_until(checkpoint_ready)
-        worker = nodes.pop()
-        worker.terminate()
+        # SIGTERM 触发优雅排空。这里需要模拟进程崩溃，验证租约接管和检查点恢复。
+        worker = nodes[-1]
+        worker.kill()
         worker.wait(timeout=10)
+        nodes.pop()
         with transaction() as tx:
             tx.execute("UPDATE run_dispatch SET expires_at=clock_timestamp() WHERE run_id=?", (interrupted,))
         wait_until(lambda: store_service.get_agent_run(interrupted)["status"] == "queued")
@@ -992,7 +994,12 @@ with TestClient(app) as client:
         for node in nodes:
             if node.poll() is None:
                 node.terminate()
-            node.wait(timeout=10)
+            try:
+                node.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                node.kill()
+                node.wait(timeout=10)
+                raise
 
 
 def test_child_registration_and_terminal_without_watcher(database):
@@ -1436,3 +1443,56 @@ def test_worker_completes_while_host_loads_and_unloads_bundle(database, monkeypa
         transcript = json.dumps(restored.messages)
         for text in ("watch job", "ok_load_bundle", "ok_query_result", "ok_unload_bundle", "watch complete"):
             assert text in transcript
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_verified_host_wait_vs_unknown_effect(database, monkeypatch, verified):
+    from app.cluster import dispatch, recovery
+    from app.cluster.database import current_lease
+    from app.services.context.history_store import history_store
+    from app.services.session_service import SessionService
+    from app.services.tool_service import tool_service
+
+    rid = "cancel-wait-" + str(verified)
+    session = SessionService().get_or_create("sess-" + rid)
+    session.platform_id = 3
+    session.host_context = {"extras": {"host_callback_base_url": "https://fixture.invalid"}}
+    session.host_tools = [{"name": "wait", "description": "wait", "endpoint": "/wait", "tags": ["read-only"]}]
+    catalog = tool_service.create_catalog_snapshot(session)
+    policy = [(3, "wait", "POST", "https://fixture.invalid/wait")] if verified else []
+    monkeypatch.setattr(settings, "verified_read_only_host_tools", policy)
+    dispatch.reserve(rid, session, {})
+    dispatch.ready(rid, session.ledger_revision)
+    lease, _ = dispatch.claim("worker", "node")
+    dispatch.begin(lease, session.ledger_revision)
+    started = asyncio.Event()
+
+    async def wait(*args, **kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    async def exercise():
+        work = asyncio.create_task(tool_service.execute(session, "wait", {}, run_id=rid, tool_call_id="call",
+                                                        catalog_snapshot=catalog))
+        await asyncio.wait_for(started.wait(), 3)
+        assert dispatch.cancel(rid)
+        work.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await work
+
+    monkeypatch.setattr(tool_service, "_invoke_host_tool", wait)
+    token = current_lease.set(lease)
+    try:
+        asyncio.run(exercise())
+        store_service.append_agent_run_event(run_id=rid, event_type="completed",
+                                             payload={"subtype": "aborted"}, status="cancelled")
+    finally:
+        current_lease.reset(token)
+    receipt = history_store.tool_receipt(session.session_id, rid, "call")
+    assert store_service.get_agent_run(rid)["status"] == "cancelled"
+    assert any(x["run_id"] == rid for x in recovery.pending()) == (not verified)
+    if verified:
+        assert receipt["status"] == "aborted"
+    else:
+        assert receipt is None
+        recovery.resolve(rid, "simulated fixture performed no operation")
