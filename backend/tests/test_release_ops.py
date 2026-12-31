@@ -273,7 +273,7 @@ def test_stop_aborts_without_disconnecting_users(monkeypatch, change, error):
         stack.stop("upgrade", drain_timeout=0)
 
 
-@pytest.mark.parametrize("failure", ["none", "check", "worker", "busy", "startup", "reopen", "db"])
+@pytest.mark.parametrize("failure", ["none", "check", "worker", "busy", "startup", "timeout", "reopen", "db"])
 def test_refresh_preserves_admission_and_never_stops_edge(failure):
     from unittest.mock import Mock
 
@@ -292,14 +292,17 @@ def test_refresh_preserves_admission_and_never_stops_edge(failure):
         stack.run.side_effect = RuntimeError("missing library")
     if failure == "busy":
         stack.run.side_effect = [None] * 4 + [RuntimeError("busy")]
+    stack.verify_closed = Mock()
     if failure == "startup":
         stack.replace_runtime.side_effect = RuntimeError("unhealthy")
+    if failure == "timeout":
+        stack.replace_runtime.side_effect = release.subprocess.TimeoutExpired("up", 30)
     if failure == "reopen":
         stack.gate.side_effect = RuntimeError("revision changed")
     if failure in {"none", "check"}:
         stack.refresh(previous, "update", check_only=failure == "check")
     else:
-        with pytest.raises((RuntimeError, ValueError)):
+        with pytest.raises((RuntimeError, ValueError, release.subprocess.TimeoutExpired)):
             stack.refresh(previous, "update")
     assert all(call.args[0] == "run" for call in stack.run.call_args_list)
     assert stack.run.call_count == {"db": 0, "worker": 1, "check": 4}.get(failure, 5)
@@ -309,12 +312,16 @@ def test_refresh_preserves_admission_and_never_stops_edge(failure):
         assert previous.run.call_count == 2
         assert stack.run.call_args_list[0].args[-3:] == ("resize", "--limit", "100")
         assert "signature(configure).bind" in stack.run.call_args_list[1].args[-1]
-    assert stack.replace_runtime.called == (failure in {"none", "startup", "reopen"})
-    assert previous.replace_runtime.called == (failure == "startup")
-    assert previous.gate.call_count == (0 if failure == "db" else 2 if failure == "startup" else 1)
+    rollback = failure in {"startup", "timeout"}
+    assert stack.replace_runtime.called == (rollback or failure in {"none", "reopen"})
+    assert previous.replace_runtime.called == rollback
+    assert stack.verify_closed.called == rollback
+    if rollback:
+        stack.verify_closed.assert_called_once_with(9)
+    assert previous.gate.call_count == (0 if failure == "db" else 2 if rollback else 1)
     assert stack.gate.called == (failure in {"none", "reopen"})
-    if failure in {"none", "startup"}:
-        gate = previous.gate if failure == "startup" else stack.gate
+    if failure == "none" or rollback:
+        gate = previous.gate if rollback else stack.gate
         gate.assert_called_with("--limit", "100", "--rate", "20", "--revision", "9", "--reason", "update",
                                 "--allow", "platform:1", "--allow", "platform:6")
 
@@ -403,3 +410,83 @@ def test_runtime_init_compose_switch(monkeypatch, tmp_path, value, expected):
         assert services[name].get("init", False) is expected
     assert services["monitor"]["stop_signal"] == "SIGINT"
     assert "init" not in services["edge"] and "init" not in services["db"]
+
+
+def test_refresh_replacement_bounds_monitor_only_and_requires_verified_services(monkeypatch):
+    from unittest.mock import Mock
+
+    stack = release.Stack.__new__(release.Stack)
+    stack.images = dict(runtime="new", db="db", edge="edge")
+    stack.seccomp = None
+    roles = (*release.RUNTIME_ROLES, "db", "edge")
+    stack.run = Mock(return_value="\n".join(roles))
+    stack.probe_endpoints = Mock()
+    stamp = "2026-01-01T00:00:00.123456789Z"
+    lines = [f"{role} {stack.images.get(role, 'new')} true {stamp} null" for role in roles]
+    monkeypatch.setattr(release.subprocess, "check_output", lambda *a, **kw: "\n".join(lines))
+    stack.replace_runtime(100)
+    calls = stack.run.call_args_list
+    assert calls[0].args == ("stop", "-t", "1", "monitor")
+    assert calls[1].args == ("up", "-d", "--no-deps", "--pull", "never", *release.RUNTIME_ROLES)
+    assert calls[2].args == ("ps", "-q", *roles)
+    assert calls[3].args[-3:] == ("100", stamp, stamp)
+    compile(calls[3].args[-4], "heartbeat-probe", "exec")
+    stack.probe_endpoints.assert_called_once()
+    lines[0] = lines[0].replace("null", '["no-new-privileges:true","seccomp={ }"]')
+    with pytest.raises(RuntimeError, match="profile"):
+        stack.verify_running_images()
+    lines.pop(0)
+    with pytest.raises(RuntimeError, match="Missing"):
+        stack.verify_running_images()
+
+
+@pytest.mark.parametrize("changed", [{}, {"revision": 10}, {"inflight": 1}, {"max_inflight": 1},
+                                     {"pending_shell_jobs": 1}, {"active_tool_leases": 1}])
+def test_rollback_requires_own_closed_gate(changed):
+    from unittest.mock import Mock
+
+    state = dict(revision=9, max_inflight=0, per_second=0, allowed=[], inflight=0, pending_shell_jobs=0,
+                 active_tool_leases=0)
+    stack = release.Stack.__new__(release.Stack)
+    stack.run = Mock(return_value=json.dumps({**state, **changed}))
+    if changed:
+        with pytest.raises(RuntimeError, match="changed or busy"):
+            stack.verify_closed(9)
+    else:
+        stack.verify_closed(9)
+    assert stack.run.call_args.args[:5] == ("run", "--rm", "--no-deps", "-T", "api")
+
+
+def test_runtime_profile_applies_to_pinned_applications_only(monkeypatch, tmp_path):
+    profile = tmp_path / "site.json"
+    profile.write_text('{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[]}', encoding="utf-8")
+    with pytest.raises(ValueError, match="restrictive"):
+        release.runtime_profile(profile)
+    profile.write_text('{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[]}', encoding="utf-8")
+    try:
+        release.compose_command()
+    except RuntimeError:
+        pytest.skip("Requires Compose v2.20+ to render the configuration")
+    lock = tmp_path / "lock.json"
+    lock.write_text("{}", encoding="utf-8")
+    for key in ("DB_PASSWORD", "AUTH_SECRET_KEY", "ADMIN_PASSWORD", "CAPABILITY_SECRET_ENCRYPTION_KEY",
+                "LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY", "NODE_ID", "PG_ADMIN_PASSWORD", "PUBLIC_URL"):
+        monkeypatch.setenv(key, "fixture")
+    monkeypatch.setenv("BACKUP_DIR", tmp_path.as_posix())
+    monkeypatch.setenv("DOCKER_GID", "999")
+    monkeypatch.setenv("RUNTIME_INIT", "false")
+    images = dict.fromkeys(("runtime", "db", "edge", "sandbox"), "sha256:" + "a" * 64)
+    monkeypatch.setattr(release, "local_images", lambda _: images)
+    env_file = tmp_path / "empty.env"
+    env_file.touch()
+    stack = release.Stack("aether-profile", image_lock=lock, env_file=env_file, runtime_seccomp=profile)
+    try:
+        cfg = json.loads(stack.run("--profile", "ops", "config", "--format", "json", capture=True))
+        for name, svc in cfg["services"].items():
+            opts = svc.get("security_opt", [])
+            assert any(opt.startswith("seccomp=") for opt in opts) == (name in release.RUNTIME_ROLES)
+            if name in release.RUNTIME_ROLES:
+                assert "no-new-privileges:true" in opts
+                assert not svc.get("init", False)
+    finally:
+        stack._overlay.cleanup()

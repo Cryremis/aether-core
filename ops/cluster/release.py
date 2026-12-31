@@ -47,12 +47,30 @@ def local_images(lock):
     return resolved
 
 
+RUNTIME_ROLES = ("api", "worker", "scheduler", "monitor")
+
+
+def runtime_profile(path):
+    # 只复用管理员提供的过滤策略，绝不传递 unconfined 或任意 Compose 片段。
+    profile = path.resolve(strict=True)
+    rules = json.loads(profile.read_text(encoding="utf-8"))
+    if not isinstance(rules, dict) or rules.get("defaultAction") not in {
+        "SCMP_ACT_ERRNO", "SCMP_ACT_KILL", "SCMP_ACT_KILL_THREAD", "SCMP_ACT_KILL_PROCESS", "SCMP_ACT_TRAP"
+    } or not isinstance(rules.get("syscalls"), list):
+        raise ValueError("Expected a restrictive Docker seccomp JSON profile")
+    return str(profile)
+
+
 class Stack:
-    def __init__(self, project, *, env_file=None, test_env=None, distributed=False, image_lock=None):
+    def __init__(self, project, *, env_file=None, test_env=None, distributed=False, image_lock=None,
+                 runtime_seccomp=None):
         if not re.fullmatch(r"aether-[a-z0-9-]+", project):
             raise ValueError("Use a dedicated aether-... project")
         self.env = {**os.environ, **(test_env or {})}
         self.images = None
+        self.seccomp = runtime_profile(runtime_seccomp) if runtime_seccomp else None
+        if self.seccomp and (not image_lock or test_env is not None):
+            raise ValueError("A site profile requires pinned production images")
         self.args = [*compose_command(), "-p", project, "-f", str(HERE/"compose.yaml")]
         if test_env is not None:
             self.args += ["-f", str(HERE/"isolated.yaml"), "--env-file", os.devnull]
@@ -67,9 +85,12 @@ class Stack:
                 overlay = Path(self._overlay.name) / "images.json"
                 roles = dict(api="runtime", worker="runtime", scheduler="runtime", monitor="runtime",
                              edge="edge", db="db", snapshot="db")
-                overlay.write_text(json.dumps({"services": {
-                    name: {"image": self.images[key], "pull_policy": "never"} for name, key in roles.items()
-                }}), encoding="utf-8")
+                services = {name: {"image": self.images[key], "pull_policy": "never"}
+                            for name, key in roles.items()}
+                if self.seccomp:
+                    for name in RUNTIME_ROLES:
+                        services[name]["security_opt"] = ["seccomp=" + self.seccomp]
+                overlay.write_text(json.dumps({"services": services}), encoding="utf-8")
                 self.args += ["-f", str(overlay)]
         self.run("config", "--quiet")
 
@@ -128,18 +149,23 @@ class Stack:
         self.probe_endpoints()
 
     def probe_endpoints(self):
-        for _ in range(12):
-            try:
-                self.run("exec", "-T", "api", "python", "-c",
-                         "import httpx; c=httpx.Client(trust_env=False); "
-                         "c.get('http://edge:8080/api/v1/health/ready').raise_for_status(); "
-                         "c.get('http://monitor:9100/ready').raise_for_status(); "
-                         "assert c.get('http://edge:8080/api/v1/internal/lifecycle/metrics').status_code==404",
-                         timeout=20)
-                return
-            except subprocess.CalledProcessError:
-                time.sleep(2)
-        raise RuntimeError("Edge or monitor unhealthy")
+        # 在单个容器进程内等待入口和监控就绪，避免每轮都启动 Compose 和 Python。
+        self.run("exec", "-T", "api", "python", "-c", """
+import time, httpx
+end = time.monotonic() + 20
+with httpx.Client(trust_env=False, timeout=2) as c:
+    while True:
+        try:
+            c.get('http://edge:8080/api/v1/health/ready').raise_for_status()
+            c.get('http://monitor:9100/ready').raise_for_status()
+            if c.get('http://edge:8080/api/v1/internal/lifecycle/metrics').status_code != 404:
+                raise RuntimeError("Internal metrics must not be exposed")
+            break
+        except httpx.HTTPError:
+            if time.monotonic() >= end:
+                raise
+            time.sleep(.2)
+""", timeout=30)
 
     def gate(self, *args):
         output = self.run("exec", "-T", "api", "python", "-m", "app.cluster", "rollout", *args, capture=True)
@@ -159,38 +185,69 @@ class Stack:
         return self.gate("--limit", str(limit), "--rate", str(rate), "--revision", str(revision),
                          "--reason", reason, *tenants)
 
-    def verify_running_images(self):
-        for role in ("api", "worker", "scheduler", "monitor", "db", "edge"):
-            ids = self.run("ps", "-q", role, capture=True).splitlines()
-            if not ids:
-                raise RuntimeError(f"Missing running {role}")
-            expected = self.images.get(role, self.images["runtime"])
-            actual = subprocess.check_output(
-                ["docker", "inspect", "--format", "{{.Image}} {{.State.Running}}", *ids],
-                text=True, timeout=10).splitlines()
-            if actual != [f"{expected} true"] * len(ids):
+    def verify_running_images(self, *, before=False):
+        roles = (*RUNTIME_ROLES, "db", "edge")
+        ids = self.run("ps", "-q", *roles, capture=True, timeout=10).splitlines()
+        if not ids:
+            raise RuntimeError("No running services")
+        # 同一台主机上 Docker 与数据库共享时钟。只认可新进程启动后写入的心跳。
+        template = ('{{index .Config.Labels "com.docker.compose.service"}} {{.Image}} {{.State.Running}} '
+                    '{{.State.StartedAt}} {{json .HostConfig.SecurityOpt}}')
+        rows = subprocess.check_output(["docker", "inspect", "--format", template, *ids],
+                                       text=True, timeout=10).splitlines()
+        found, starts = set(), []
+        for row in rows:
+            role, image, running, stamp, security = row.split(" ", 4)
+            if (role not in roles or image != self.images.get(role, self.images["runtime"])
+                    or running != "true" or (role != "worker" and role in found)):
                 raise RuntimeError(f"Unexpected live image or state for {role}")
+            if role in RUNTIME_ROLES:
+                custom = any(v.startswith(("seccomp=", "seccomp:")) for v in json.loads(security) or [])
+                if (custom and not self.seccomp) or (not before and self.seccomp and not custom):
+                    raise RuntimeError("Preserve the active site profile via --runtime-seccomp")
+            if role in ("worker", "scheduler"):
+                starts.append(stamp)
+            found.add(role)
+        if len(rows) != len(ids) or found != set(roles):
+            raise RuntimeError("Missing running services")
+        return starts
 
     def replace_runtime(self, limit):
-        # 保留入口和数据库。旧进程心跳在退出后仍可能存活 15 秒，只接受启动后的新心跳。
-        self.run("up", "-d", "--no-deps", "--pull", "never", "api", "worker", "scheduler", "monitor",
-                 timeout=60)
-        self.verify_running_images()
+        # 旧 monitor 的 PID 1 可能忽略 TERM。仅限制这个无业务任务的进程，其他角色仍正常退出。
+        started = time.monotonic()
+        self.run("stop", "-t", "1", "monitor", timeout=8)
+        print(f"Monitor stop: {time.monotonic() - started:.2f}s", flush=True)
+        self.run("up", "-d", "--no-deps", "--pull", "never", *RUNTIME_ROLES, timeout=30)
+        print(f"Runtime up: {time.monotonic() - started:.2f}s", flush=True)
+        starts = self.verify_running_images()
         self.run("exec", "-T", "api", "python", "-c", """
-import os, time
+import os, sys, time
+from datetime import datetime
 from app.cluster.database import transaction
-with transaction() as tx:
-    start = tx.execute('SELECT clock_timestamp()').fetchone()[0]
+from check import check
+start = max(datetime.fromisoformat(t.replace("Z", "+00:00")) for t in sys.argv[2:])
 for _ in range(60):
     with transaction() as tx:
-        roles = [row[0] for row in tx.execute('SELECT role FROM runtime_members WHERE last_seen>?', (start,))]
+        roles = [row[0] for row in tx.execute('SELECT role FROM runtime_members WHERE last_seen>=?', (start,))]
     if roles.count('worker') == int(os.environ['EXPECTED_WORKERS']) and roles.count('scheduler') == 1:
         break
-    time.sleep(.25)
+    time.sleep(.2)
 else:
     raise RuntimeError('Missing fresh runtime heartbeats')
-""", timeout=22)
-        self.preflight(limit)
+check("preflight", int(sys.argv[1]))
+""", str(limit), *starts, timeout=22)
+        self.probe_endpoints()
+        print(f"Runtime ready: {time.monotonic() - started:.2f}s", flush=True)
+
+    def verify_closed(self, revision):
+        # API 容器可能处于 created 状态。通过独立容器确认本次关闸仍有效，避免覆盖并发操作。
+        raw = self.run("run", "--rm", "--no-deps", "-T", "api", "python", "-c",
+                       "import json; from app.cluster.rollout import status; print(json.dumps(status()))",
+                       capture=True, timeout=20)
+        state = json.loads(raw.splitlines()[-1])
+        if (state["revision"] != revision or state["allowed"] or any(state[key] for key in
+                ("max_inflight", "per_second", "inflight", "pending_shell_jobs", "active_tool_leases"))):
+            raise RuntimeError("Admission changed or busy, refusing automatic rollback")
 
     def refresh(self, previous, reason, *, check_only=False, controller="candidate"):
         if controller not in {"candidate", "previous"}:
@@ -199,7 +256,7 @@ else:
             raise ValueError("Provide distinct pinned runtime images")
         if any(self.images[k] != previous.images[k] for k in ("db", "edge", "sandbox")):
             raise ValueError("Refresh only supports application updates")
-        previous.verify_running_images()
+        previous.verify_running_images(before=True)
         state = previous.gate()
         limit = state["max_inflight"]
         if not limit or not state["allowed"]:
@@ -231,7 +288,8 @@ else:
                   *(part for tenant in state["allowed"] for part in ("--allow", tenant)))
         try:
             self.replace_runtime(limit)
-        except (subprocess.CalledProcessError, RuntimeError, ValueError):
+        except (subprocess.SubprocessError, OSError, RuntimeError, ValueError):
+            control.verify_closed(revision + 1)
             print("Candidate failed, restoring previous runtime", flush=True)
             previous.replace_runtime(limit)
             previous.gate(*reopen)
@@ -277,6 +335,7 @@ if __name__ == "__main__":
     parser.add_argument("--project", required=True)
     parser.add_argument("--distributed", action="store_true")
     parser.add_argument("--image-lock", type=Path, help="Trusted offline images.json, after docker load")
+    parser.add_argument("--runtime-seccomp", type=Path, help="Existing restrictive site profile for pinned images")
     actions = parser.add_subparsers(dest="action", required=True)
     for command in ("migrate", "start", "preflight", "status"):
         actions.add_parser(command)
@@ -306,7 +365,8 @@ if __name__ == "__main__":
     # 紧急关流只依赖在线 API，不能要求所有离线镜像仍在本机。
     control = opts.action in ("status", "close", "stop")
     stack = Stack(opts.project, env_file=opts.env_file, distributed=opts.distributed,
-                  image_lock=None if control else opts.image_lock)
+                  image_lock=None if control else opts.image_lock,
+                  runtime_seccomp=None if control else opts.runtime_seccomp)
     if opts.action not in ("status", "stop", "close"):
         stack.validate_production()
     if opts.action in ("backup", "verify", "restore"):
@@ -316,7 +376,8 @@ if __name__ == "__main__":
     elif opts.action == "refresh":
         if opts.distributed or not opts.image_lock:
             parser.error("Refresh requires a single host and --image-lock")
-        previous = Stack(opts.project, env_file=opts.env_file, image_lock=opts.previous_lock)
+        previous = Stack(opts.project, env_file=opts.env_file, image_lock=opts.previous_lock,
+                         runtime_seccomp=opts.runtime_seccomp)
         previous.validate_production()
         stack.refresh(previous, opts.reason, check_only=opts.check_only, controller=opts.controller)
     elif opts.action == "resize":

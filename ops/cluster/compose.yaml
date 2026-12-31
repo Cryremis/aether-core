@@ -82,7 +82,7 @@ services:
       - control:/control
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8100/api/v1/health/ready', timeout=3)"]
-      interval: 5s
+      interval: 2s
       timeout: 4s
       retries: 12
   worker:

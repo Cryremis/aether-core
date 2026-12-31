@@ -168,7 +168,7 @@ python ops/cluster/build.py "$NEW_TAG" --arch "$ARCH" --runtime-base "$OLD_RUNTI
 python ops/cluster/release.py --project "$PROJECT" --env-file "$ENV_FILE" --image-lock "$NEW_LOCK" refresh --previous-lock "$OLD_LOCK" --reason "compatible code update" --check-only
 ```
 
-启动或健康检查明确失败会尝试恢复旧角色，核对新心跳和网关后按版本恢复原准入。超时、进程中断、并发关流或开闸结果未知时先查 status、实际镜像和任务，禁止盲目重启或强开。若准入关闭且确认无任务、无并发发布，按旧清单 start 和 preflight 后以当前版本恢复原租户、速率和上限。成功后需回退时交换清单，以相同流程操作。
+替换容器或探测阶段失败（含超时）时，工具先用独立容器查询原准入记录，确认关闸版本未被更改且无在途任务后，才尝试恢复旧角色。回退须通过镜像、心跳、容量与网关检查，才按版本恢复原准入。即使自动回退成功，发布命令也会返回失败。若查询失败、回退失败、关闸或开闸结果未知、进程中断或有并发操作，先查 status、实际镜像和任务，禁止盲目重启或强开。若准入关闭且确认无任务、无并发发布，按旧清单 start 和 preflight 后以当前版本恢复原租户、速率和上限。成功后需回退时交换清单，以相同流程操作。
 
 ### 兼容旧运行时
 
@@ -177,6 +177,10 @@ python ops/cluster/release.py --project "$PROJECT" --env-file "$ENV_FILE" --imag
 ```sh
 python ops/cluster/release.py --project "$PROJECT" --env-file "$ENV_FILE" --image-lock "$OLD_LOCK" refresh --previous-lock "$NEW_LOCK" --controller previous --reason "compatible rollback" --check-only
 ```
+
+使用站点 seccomp 策略的部署必须在全局参数中指定 `--runtime-seccomp /absolute/path/profile.json`，放在 refresh 等子命令之前，沿用现场已审核的同一份文件。工具按原路径给应用四个角色叠加该策略，同时保留 no-new-privileges；不改数据库和入口。升级、回退和以后按锁启动均传同一参数。默认不覆盖 Docker 策略。不要重复在 Compose 覆盖层声明同一策略。核对现场原文件摘要和合并配置，缺少文件、策略不兼容或权限变化时停止发布。
+
+首次升级时旧 monitor 可能不响应默认停止信号。确认空闲并关闸后，工具仅对无业务任务的 monitor 执行 stop -t 1，超时由 Docker 强制结束该监控进程。其他进程保留原停止策略。API 容器健康探测间隔从 5 秒改为 2 秒。工具分段记录监控停止、应用拉起与通过校验的累计时间；实测时仍须独立连续采样入口与数据库准入状态，包含首次更新及逆向回退。快速路径限定单 Docker 宿主，容器启动时间与数据库心跳必须共用同一主机时钟。
 
 RUNTIME_INIT 默认为 true。仅当 Docker 守护进程缺少 docker-init 时，在隔离环境的独立环境文件中设置 RUNTIME_INIT=false。确认合并配置中 api、worker、scheduler 和 monitor 四个角色的 init 均关闭。独立验证 PID 1 的退出、子进程回收、健康检查与回退耗时，生产使用同一设置。关闭后由应用处理信号和子进程，宿主恢复 init 支持后移除此配置并在下次更新时验证。既有容器的停机信号不会被新配置更改，若演练超时请保留线上版本。
 
