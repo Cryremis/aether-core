@@ -285,7 +285,7 @@ def test_refresh_preserves_admission_and_never_stops_edge(failure):
     stack.images = dict(previous.images, runtime="new")
     stack.run = Mock()
     stack.replace_runtime = Mock()
-    stack.gate = Mock()
+    stack.reopen = Mock()
     if failure == "db":
         stack.images["db"] = "other"
     if failure == "worker":
@@ -298,7 +298,7 @@ def test_refresh_preserves_admission_and_never_stops_edge(failure):
     if failure == "timeout":
         stack.replace_runtime.side_effect = release.subprocess.TimeoutExpired("up", 30)
     if failure == "reopen":
-        stack.gate.side_effect = RuntimeError("revision changed")
+        stack.reopen.side_effect = RuntimeError("revision changed")
     if failure in {"none", "check"}:
         stack.refresh(previous, "update", check_only=failure == "check")
     else:
@@ -318,12 +318,12 @@ def test_refresh_preserves_admission_and_never_stops_edge(failure):
     assert stack.verify_closed.called == rollback
     if rollback:
         stack.verify_closed.assert_called_once_with(9)
-    assert previous.gate.call_count == (0 if failure == "db" else 2 if rollback else 1)
-    assert stack.gate.called == (failure in {"none", "reopen"})
+    assert previous.gate.call_count == (0 if failure == "db" else 1)
+    assert stack.reopen.called == (failure in {"none", "reopen"})
+    assert previous.reopen.called == rollback
     if failure == "none" or rollback:
-        gate = previous.gate if rollback else stack.gate
-        gate.assert_called_with("--limit", "100", "--rate", "20", "--revision", "9", "--reason", "update",
-                                "--allow", "platform:1", "--allow", "platform:6")
+        gate = previous.reopen if rollback else stack.reopen
+        gate.assert_called_once_with(previous.gate.return_value, "update")
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -337,6 +337,7 @@ def test_refresh_legacy_peer_never_runs_new_control_commands(reverse, failure):
         stack.verify_running_images = Mock()
         stack.gate = Mock(return_value=dict(max_inflight=100, per_second=20, allowed=["platform:2"], revision=5))
         stack.replace_runtime = Mock()
+        stack.reopen = Mock()
         stack.probe_endpoints = Mock()
         stack.run = Mock()
     target, running = (old, new) if reverse else (new, old)
@@ -359,7 +360,7 @@ def test_refresh_legacy_peer_never_runs_new_control_commands(reverse, failure):
         target.replace_runtime.assert_called_once_with(100)
         assert "reason=sys.argv" in str(new.run.call_args_list[-1])
         assert new.run.call_args_list[-1].args[-2:] == ("5", "deploy")
-        assert target.gate.call_args.args[5] == "6"
+        target.reopen.assert_called_once_with(running.gate.return_value, "deploy")
     running.gate.assert_called_once_with()
     assert all("resize" not in str(c) and "idle_only" not in str(c) for c in old.run.call_args_list)
 
@@ -409,6 +410,9 @@ def test_runtime_init_compose_switch(monkeypatch, tmp_path, value, expected):
     for name in ("api", "worker", "scheduler", "monitor"):
         assert services[name].get("init", False) is expected
     assert services["monitor"]["stop_signal"] == "SIGINT"
+    cmd = services["monitor"]["command"]
+    assert cmd[:2] == ["python", "-c"]
+    compile(cmd[2], "monitor-startup", "exec")
     assert "init" not in services["edge"] and "init" not in services["db"]
 
 
@@ -426,12 +430,13 @@ def test_refresh_replacement_bounds_monitor_only_and_requires_verified_services(
     monkeypatch.setattr(release.subprocess, "check_output", lambda *a, **kw: "\n".join(lines))
     stack.replace_runtime(100)
     calls = stack.run.call_args_list
-    assert calls[0].args == ("stop", "-t", "1", "monitor")
-    assert calls[1].args == ("up", "-d", "--no-deps", "--pull", "never", *release.RUNTIME_ROLES)
-    assert calls[2].args == ("ps", "-q", *roles)
-    assert calls[3].args[-3:] == ("100", stamp, stamp)
-    compile(calls[3].args[-4], "heartbeat-probe", "exec")
-    stack.probe_endpoints.assert_called_once()
+    up = ("up", "-d", "--no-deps", "--pull", "never")
+    assert {c.args for c in calls[:2]} == {("stop", "-t", "1", "monitor"), (*up, "api", "worker", "scheduler")}
+    assert calls[2].args == (*up, "monitor")
+    assert calls[3].args == ("ps", "-q", *roles)
+    assert calls[4].args[-3:] == ("100", stamp, stamp)
+    compile(calls[4].args[-4], "heartbeat-probe", "exec")
+    assert release.PROBE_ENDPOINTS in calls[4].args[-4]
     lines[0] = lines[0].replace("null", '["no-new-privileges:true","seccomp={ }"]')
     with pytest.raises(RuntimeError, match="profile"):
         stack.verify_running_images()
@@ -490,3 +495,32 @@ def test_runtime_profile_applies_to_pinned_applications_only(monkeypatch, tmp_pa
                 assert not svc.get("init", False)
     finally:
         stack._overlay.cleanup()
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_reopen_checks_original_policy_and_revision(monkeypatch, conflict):
+    import io
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    stack = release.Stack.__new__(release.Stack)
+    stack.run = Mock()
+    state = dict(revision=7, max_inflight=100, per_second=20, allowed=["platform:1", "user:3"])
+    stack.reopen(state, "refresh")
+    args, kwargs = stack.run.call_args
+    assert args[:5] == ("exec", "-T", "api", "python", "-c")
+    validate, schema, configure = Mock(), Mock(), Mock()
+    monkeypatch.setitem(sys.modules, "app.services.runtime_guard", SimpleNamespace(validate_cluster=validate))
+    monkeypatch.setitem(sys.modules, "app.cluster.database", SimpleNamespace(schema=schema))
+    monkeypatch.setitem(sys.modules, "app.cluster.rollout",
+                        SimpleNamespace(configure=configure, status=lambda: dict(state, revision=10 if conflict else 9)))
+    monkeypatch.setattr(sys, "stdin", io.StringIO(kwargs["stdin"]))
+    if conflict:
+        with pytest.raises(RuntimeError, match="Check current admission"):
+            exec(args[5], {})
+    else:
+        exec(args[5], {})
+    validate.assert_called_once()
+    schema.assert_called_once()
+    configure.assert_called_once_with(limit=100, rate=20, tenants=state["allowed"], revision=8, reason="refresh")

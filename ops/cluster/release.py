@@ -1,5 +1,6 @@
 """Explicit operations for a single, dedicated Compose canary stack."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
@@ -46,6 +47,23 @@ def local_images(lock):
             raise ValueError("Local image identity or platform mismatch")
     return resolved
 
+
+PROBE_ENDPOINTS = """
+import time, httpx
+end = time.monotonic() + 20
+with httpx.Client(trust_env=False, timeout=2) as c:
+    while True:
+        try:
+            c.get('http://edge:8080/api/v1/health/ready').raise_for_status()
+            c.get('http://monitor:9100/ready').raise_for_status()
+            if c.get('http://edge:8080/api/v1/internal/lifecycle/metrics').status_code != 404:
+                raise RuntimeError("Internal metrics must not be exposed")
+            break
+        except httpx.HTTPError:
+            if time.monotonic() >= end:
+                raise
+            time.sleep(.2)
+"""
 
 RUNTIME_ROLES = ("api", "worker", "scheduler", "monitor")
 
@@ -150,22 +168,7 @@ class Stack:
 
     def probe_endpoints(self):
         # 在单个容器进程内等待入口和监控就绪，避免每轮都启动 Compose 和 Python。
-        self.run("exec", "-T", "api", "python", "-c", """
-import time, httpx
-end = time.monotonic() + 20
-with httpx.Client(trust_env=False, timeout=2) as c:
-    while True:
-        try:
-            c.get('http://edge:8080/api/v1/health/ready').raise_for_status()
-            c.get('http://monitor:9100/ready').raise_for_status()
-            if c.get('http://edge:8080/api/v1/internal/lifecycle/metrics').status_code != 404:
-                raise RuntimeError("Internal metrics must not be exposed")
-            break
-        except httpx.HTTPError:
-            if time.monotonic() >= end:
-                raise
-            time.sleep(.2)
-""", timeout=30)
+        self.run("exec", "-T", "api", "python", "-c", PROBE_ENDPOINTS, timeout=30)
 
     def gate(self, *args):
         output = self.run("exec", "-T", "api", "python", "-m", "app.cluster", "rollout", *args, capture=True)
@@ -215,9 +218,14 @@ with httpx.Client(trust_env=False, timeout=2) as c:
     def replace_runtime(self, limit):
         # 旧 monitor 的 PID 1 可能忽略 TERM。仅限制这个无业务任务的进程，其他角色仍正常退出。
         started = time.monotonic()
-        self.run("stop", "-t", "1", "monitor", timeout=8)
-        print(f"Monitor stop: {time.monotonic() - started:.2f}s", flush=True)
-        self.run("up", "-d", "--no-deps", "--pull", "never", *RUNTIME_ROLES, timeout=30)
+        # 两个操作没有共同的目标容器。异常路径也必须等两个客户端都退出才能开始回退。
+        up = ("up", "-d", "--no-deps", "--pull", "never")
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            monitor = pool.submit(self.run, "stop", "-t", "1", "monitor", timeout=8)
+            self.run(*up, "api", "worker", "scheduler", timeout=30)
+            monitor.result()
+        print(f"Application up: {time.monotonic() - started:.2f}s", flush=True)
+        self.run(*up, "monitor", timeout=15)
         print(f"Runtime up: {time.monotonic() - started:.2f}s", flush=True)
         starts = self.verify_running_images()
         self.run("exec", "-T", "api", "python", "-c", """
@@ -235,9 +243,29 @@ for _ in range(60):
 else:
     raise RuntimeError('Missing fresh runtime heartbeats')
 check("preflight", int(sys.argv[1]))
-""", str(limit), *starts, timeout=22)
-        self.probe_endpoints()
+""" + PROBE_ENDPOINTS, str(limit), *starts, timeout=40)
         print(f"Runtime ready: {time.monotonic() - started:.2f}s", flush=True)
+
+    def reopen(self, state, reason):
+        # 独立于探测，命令发出后若结果未知，绝不触发反向替换。
+        # 仅导入开闸所需的模块，仍走正式 validate_cluster / schema / configure。
+        payload = dict(limit=state["max_inflight"], rate=state["per_second"], tenants=state["allowed"],
+                       revision=state["revision"] + 1, reason=reason)
+        self.run("exec", "-T", "api", "python", "-c", """
+import json, sys
+from app.cluster.database import schema
+from app.cluster.rollout import configure, status
+from app.services.runtime_guard import validate_cluster
+validate_cluster()
+schema()
+args = json.load(sys.stdin)
+configure(**args)
+result = status()
+if (result["revision"] != args["revision"] + 1 or result["max_inflight"] != args["limit"]
+        or result["per_second"] != args["rate"] or sorted(result["allowed"]) != sorted(args["tenants"])):
+    raise RuntimeError("Check current admission before further action")
+print(json.dumps(result))
+""", stdin=json.dumps(payload), timeout=20)
 
     def verify_closed(self, revision):
         # API 容器可能处于 created 状态。通过独立容器确认本次关闸仍有效，避免覆盖并发操作。
@@ -283,19 +311,16 @@ check("preflight", int(sys.argv[1]))
                     "import sys; from app.cluster.rollout import configure; "
                     "configure(limit=0, rate=0, tenants=[], revision=int(sys.argv[1]), "
                     "reason=sys.argv[2], idle_only=True)", str(revision), reason)
-        reopen = ("--limit", str(limit), "--rate", str(state["per_second"]),
-                  "--revision", str(revision + 1), "--reason", reason,
-                  *(part for tenant in state["allowed"] for part in ("--allow", tenant)))
         try:
             self.replace_runtime(limit)
         except (subprocess.SubprocessError, OSError, RuntimeError, ValueError):
             control.verify_closed(revision + 1)
             print("Candidate failed, restoring previous runtime", flush=True)
             previous.replace_runtime(limit)
-            previous.gate(*reopen)
+            previous.reopen(state, reason)
             raise
         # 开闸结果未知时不能回滚容器，避免打断已经开始的新任务。
-        self.gate(*reopen)
+        self.reopen(state, reason)
         print(f"Refresh including gate transaction: {time.monotonic() - start:.2f}s", flush=True)
 
 

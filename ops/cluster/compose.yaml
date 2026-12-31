@@ -112,7 +112,23 @@ services:
       ALERT_WEBHOOK: "${ALERT_WEBHOOK:-}"
     # Python handles SIGINT even as PID 1 on hosts without docker-init.
     stop_signal: SIGINT
-    command: ["python", "monitor.py"]
+    # During refresh the API and monitor start concurrently. Avoid a failed first
+    # sample and its five-second retry, but never suppress a persistent outage.
+    command:
+      - python
+      - -c
+      - |
+        import os, time, httpx
+        end = time.monotonic() + 8
+        with httpx.Client(timeout=1, trust_env=False) as client:
+            while time.monotonic() < end:
+                try:
+                    if client.get("http://api:8100/api/v1/health/ready").status_code == 200:
+                        break
+                except httpx.HTTPError:
+                    pass
+                time.sleep(.15)
+        os.execlp("python", "python", "monitor.py")
     depends_on:
       api: {condition: service_healthy}
   edge:
