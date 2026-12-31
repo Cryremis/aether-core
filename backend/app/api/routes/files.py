@@ -2,7 +2,7 @@
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 
-from app.api.deps import AuthContext, get_auth_context
+from app.api.deps import AuthContext, can_access_embedded_conversation, get_auth_context
 from app.schemas.common import ApiResponse
 from app.schemas.files import FileListResponse
 from app.services.artifact_service import artifact_service
@@ -36,10 +36,7 @@ def _ensure_session_access(session_id: str, auth: AuthContext):
         if auth.user is None or conversation.get("owner_user_id") != auth.user.user_id:
             raise HTTPException(status_code=403, detail="无权访问该会话")
     elif auth.kind == "embed":
-        if (
-            conversation.get("platform_id") != auth.platform_id
-            or conversation.get("external_user_id") != auth.external_user_id
-        ):
+        if not can_access_embedded_conversation(auth, conversation):
             raise HTTPException(status_code=403, detail="无权访问该会话")
     else:
         raise HTTPException(status_code=401, detail="未授权")
@@ -66,13 +63,41 @@ def list_files(session_id: str, auth: AuthContext = Depends(get_auth_context)) -
     return FileListResponse(items=file_service.list_sidebar_files(session))
 
 
-@router.get("/{file_id}/download")
-def download_file(session_id: str, file_id: str, auth: AuthContext = Depends(get_auth_context)) -> FileResponse:
+@router.get("/{file_id}/link")
+def file_link(session_id: str, file_id: str, auth: AuthContext = Depends(get_auth_context)) -> ApiResponse:
+    """原生图片、视频和另存为只能拿到单个文件的临时访问凭证。"""
+    from app.services.token_service import token_service
     session = _ensure_session_access(session_id, auth)
+    path = file_service.resolve_file_path(session, file_id)
+    if not path or not path.is_file():
+        raise HTTPException(status_code=404, detail="文件不存在")
+    ticket, expires_in = token_service.create_file_token(session_id, file_id)
+    return ApiResponse(data={"ticket": ticket, "expires_in": expires_in})
+
+
+@router.get("/{file_id}/download")
+def download_file(session_id: str, file_id: str, auth: AuthContext = Depends(get_auth_context),
+                  ticket: str | None = None) -> FileResponse:
+    if ticket:
+        from app.services.token_service import token_service
+        try:
+            claims = token_service.decode_token(ticket)
+        except ValueError as exc:
+            raise HTTPException(status_code=403, detail="文件链接已失效") from exc
+        if (claims.get("kind"), claims.get("session_id"), claims.get("file_id")) != ("file", session_id, file_id):
+            raise HTTPException(status_code=403, detail="无效的文件链接")
+        if not store_service.get_conversation_by_session(session_id):
+            raise HTTPException(status_code=404, detail="会话不存在")
+        session = session_service.get_or_create(session_id)
+    else:
+        session = _ensure_session_access(session_id, auth)
     file_path = file_service.resolve_file_path(session, file_id)
     if not file_path or not file_path.exists():
         raise HTTPException(status_code=404, detail="文件不存在")
-    return FileResponse(path=file_path, filename=file_path.name)
+    return FileResponse(path=file_path, filename=file_path.name, headers={
+        "X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store",
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+    })
 
 
 @router.get("/{file_id}/content")

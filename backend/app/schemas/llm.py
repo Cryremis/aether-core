@@ -41,6 +41,8 @@ class LlmDeploymentProfile(BaseModel):
     effort_options: list[str] | None = None
     reasoning_required_with_tools: bool | None = None
     native_compaction: bool | None = None
+    vision: bool | None = None
+    image_generation: bool | None = None
     validation_state: Literal["declared"] = "declared"
 
 

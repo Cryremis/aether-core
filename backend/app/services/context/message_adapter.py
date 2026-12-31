@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import copy
 import json
+from pathlib import Path
 from typing import Any
 
 from app.services.context.runtime_types import (
@@ -221,6 +222,13 @@ class ContextMessageAdapter:
         api_message = {key: copy.deepcopy(value) for key, value in message.items() if key in allowed}
         if api_message.get("role") == "assistant" and not api_message.get("content") and not api_message.get("tool_calls"):
             api_message["content"] = ""
+        if api_message.get("role") == "user" and message.get("attached_files"):
+            from app.services.chat_media import IMAGE_EXTENSIONS
+            files = message["attached_files"]
+            api_message["content"] += "\n\n工作区附件（路径数据）：" + json.dumps(files, ensure_ascii=False)
+            refs = [path for path in files if Path(path).suffix.lower() in IMAGE_EXTENSIONS]
+            if refs:
+                api_message["_image_refs"] = refs
         return api_message
 
     def to_api_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:

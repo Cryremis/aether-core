@@ -48,6 +48,7 @@ import { RunReplayExpiredError, RunStreamInterruptedError } from "../api/sse";
 import { ElicitationPanel } from "../components/ElicitationPanel";
 import { WorkboardDock } from "../components/WorkboardDock";
 import { ChatTimeline } from "../components/workbench/ChatTimeline";
+import { ChatMediaProvider, MediaViewer, mediaKind } from "../components/workbench/ChatMedia";
 import { Composer } from "../components/workbench/Composer";
 import { ContextStatusPill } from "../components/workbench/ContextStatusPill";
 import { LlmConfigDialog } from "../components/workbench/LlmConfigDialog";
@@ -68,6 +69,7 @@ import type {
   AssistantBlock,
   ChatMessage,
   ContextStatus,
+  DraftAttachment,
   FileItem,
   LlmDialogState,
   PendingUserEcho,
@@ -129,6 +131,7 @@ function fromCommittedMessage(item: CommittedChatMessage): Extract<TranscriptMes
     id: item.id,
     role: "user",
     content: item.content,
+    attached_files: item.attached_files,
     timestamp: item.timestamp,
   };
 }
@@ -209,6 +212,10 @@ export function WorkbenchPage({
   const [pendingUserEcho, setPendingUserEcho] = useState<PendingUserEcho | null>(null);
   const [skills, setSkills] = useState<SkillItem[]>([]);
   const [files, setFiles] = useState<FileItem[]>([]);
+  const [viewer, setViewer] = useState<FileItem | null>(null);
+  const [draftFiles, setDraftFiles] = useState<DraftAttachment[]>([]);
+  const [uploading, setUploading] = useState(false);
+  const uploaded = useRef(new WeakMap<File, { session: string; item: FileItem }>());
   const [selectedFile, setSelectedFile] = useState<FileItem | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [draggedNames, setDraggedNames] = useState<string[]>([]);
@@ -360,12 +367,18 @@ export function WorkbenchPage({
 
   useEffect(() => {
     activeViewSessionIdRef.current = activeSessionId;
+    setViewer(null);
   }, [activeSessionId]);
 
   useEffect(() => {
     if (lastMainSessionIdRef.current === null) {
       lastMainSessionIdRef.current = mainSessionId;
       return;
+    }
+    if (lastMainSessionIdRef.current !== mainSessionId && lastMainSessionIdRef.current) {
+      setDraftFiles([]);
+      setQueuedMessages([]);
+      queuedMessagesRef.current = [];
     }
     if (lastMainSessionIdRef.current !== mainSessionId && activeSubagentSessionId) {
       childAbortControllerRef.current?.abort();
@@ -1153,6 +1166,10 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
         return;
       }
 
+      if (eventType === "media_notice") {
+        setRefreshNotice({ sessionId: effectiveSessionId, text: String(payload.message) });
+        return;
+      }
       if (eventType === "files_snapshot") {
         setFiles((payload.items ?? []) as FileItem[]);
         return;
@@ -1398,17 +1415,39 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
     }),
   });
 
+  const addDraftFiles = (added: DraftAttachment[]) => {
+    if (uploading || isSubagentView) return;
+    if (draftFiles.length + added.length > 24) {
+      setError("每条消息最多添加 24 个附件");
+      return;
+    }
+    setDraftFiles(current => [...current, ...added]);
+  };
+
+  const attachExisting = isSubagentView || uploading ? undefined : (file: FileItem) => {
+    if (!draftFiles.some(item => "file_id" in item && item.file_id === file.file_id)) addDraftFiles([file]);
+    setViewer(null);
+    if (isMobile) setIsSidebarOpen(false);
+  };
+
   const handleSend = async (
     userText: string,
     skipAddUserBubble = false,
     pendingUserBubble?: { id: string; content: string },
+    attachments: DraftAttachment[] = [],
+    targetSession?: string,
     quick?: { id: string; received: () => void },
   ) => {
     if (!userText) return;
     if (toolRefreshRef.current && toolRefreshRef.current === mainSessionId) return false;
     
     if (!skipAddUserBubble && isStreamingRef.current) {
-      const newMsg = { id: `queued-${Date.now()}`, content: userText, queuedAt: Date.now() };
+      if (attachments.length + queuedMessagesRef.current.reduce((n, item) => n + (item.files?.length ?? 0), 0) > 24) {
+        setError("排队中的附件总数不能超过 24 个");
+        return false;
+      }
+      const newMsg = { id: `queued-${Date.now()}`, content: userText, queuedAt: Date.now(), files: attachments };
+      if (attachments.length) setDraftFiles([]);
       setQueuedMessages((current) => [...current, newMsg]);
       queuedMessagesRef.current = [...queuedMessagesRef.current, newMsg];
       return;
@@ -1418,8 +1457,9 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
     const assistantId = `assistant-${roundStartTime}`;
     const primaryClientMessageId = quick?.id || `client-user-${roundStartTime}-${randomIdSegment()}`;
 
-    let effectiveSessionId = sessionId || localSessionId;
+    let effectiveSessionId = targetSession || sessionId || localSessionId;
     const wasNewSession = isNewSession && !effectiveSessionId;
+    if (attachments.length) setUploading(true);
     if (wasNewSession) {
       try {
         const created = await bootstrapAdminSession(isEmbedMode ? sessionId || undefined : undefined);
@@ -1429,9 +1469,42 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
         newlyCreatedSessionRef.current = effectiveSessionId;
       } catch (err) {
         setError(err instanceof Error ? err.message : "创建会话失败");
-        return err instanceof ServiceRestartingError ? false : undefined;
+        setUploading(false);
+        return false;
       }
     }
+
+    const attached: FileItem[] = [];
+    if (attachments.length) {
+      try {
+        if (!effectiveSessionId) throw new Error("无法获取会话 ID");
+        for (const file of attachments) {
+          if ("file_id" in file) {
+            attached.push(file);
+            continue;
+          }
+          const previous = uploaded.current.get(file);
+          const item: FileItem = previous?.session === effectiveSessionId
+            ? previous.item : (await uploadFile(effectiveSessionId, file)).data;
+          if (!mountedRef.current || (activeSessionIdRef.current && activeSessionIdRef.current !== effectiveSessionId)) return;
+          uploaded.current.set(file, { session: effectiveSessionId, item });
+          attached.push(item);
+        }
+        setFiles(current => [...current.filter(old => !attached.some(item => item.file_id === old.file_id)), ...attached]);
+        if (!skipAddUserBubble) setDraftFiles([]);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "附件上传失败");
+        if (skipAddUserBubble) {
+          queuedMessagesRef.current.unshift({ id: primaryClientMessageId, content: userText, files: attachments, queuedAt: Date.now() });
+          setQueuedMessages([...queuedMessagesRef.current]);
+        }
+        return false;
+      } finally {
+        setUploading(false);
+      }
+    }
+    const attachmentPaths = attached.flatMap(item => item.relative_path ? [item.relative_path] : []);
+    setRefreshNotice(null);
 
     const abortController = new AbortController();
     abortControllerRef.current = abortController;
@@ -1446,11 +1519,13 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
             id: pendingUserBubble.id,
             role: "user",
             content: pendingUserBubble.content,
+            attached_files: attachmentPaths,
           }
         : {
             id: primaryClientMessageId,
             role: "user",
             content: userText,
+            attached_files: attachmentPaths,
           },
     );
 
@@ -1515,6 +1590,7 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
         return handleEvent(...args);
       };
       await streamChat(effectiveSessionId, userText, allowNetwork, receive, abortController.signal, {
+        fileIds: attached.map(item => item.file_id),
         clientMessageId: skipAddUserBubble && pendingUserBubble
           ? pendingUserBubble.id
           : primaryClientMessageId,
@@ -1534,13 +1610,16 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
         setReconnectAvailable(true);
       } else {
         setError(chatError instanceof Error ? chatError.message : "对话执行失败");
-        if (chatError instanceof ServiceRestartingError || chatError instanceof SessionRunConflictError) {
+        if (chatError instanceof ServiceRestartingError || chatError instanceof SessionRunConflictError ||
+            (attachments.length && pendingUserEchoRef.current?.id === (pendingUserBubble?.id ?? primaryClientMessageId))) {
           setTranscriptMessages((current) => current.filter((item) => item.id !== assistantId));
           if (chatError instanceof SessionRunConflictError && effectiveSessionId) requestSessionReload(effectiveSessionId);
           if (skipAddUserBubble) {
-            const unsent = { id: pendingUserBubble?.id ?? primaryClientMessageId, content: userText, queuedAt: Date.now() };
+            const unsent = { id: pendingUserBubble?.id ?? primaryClientMessageId, content: userText, files: attachments, queuedAt: Date.now() };
             queuedMessagesRef.current = [unsent, ...queuedMessagesRef.current];
             setQueuedMessages(queuedMessagesRef.current);
+          } else if (attachments.length) {
+            setDraftFiles(current => [...attachments, ...current]);
           }
           return false;
         }
@@ -1585,7 +1664,7 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
         };
         queuedMessagesRef.current = [];
         setQueuedMessages([]);
-        void handleSend(mergedContent, true, mergedBubble);
+        void handleSend(mergedContent, true, mergedBubble, currentQueue.flatMap(msg => msg.files ?? []), effectiveSessionId || undefined);
       }
     }
   };
@@ -1923,6 +2002,10 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
   };
 
   const handlePreviewFile = async (file: FileItem) => {
+    if (mediaKind(file.name) !== "file") {
+      setViewer(file);
+      return;
+    }
     setSelectedFile(file);
     setFilePreviewContent("");
     setFilePreviewError("");
@@ -1978,7 +2061,7 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
       acknowledge(true, "消息已排队");
       return;
     }
-    void handleSend(text, false, undefined, { id, received: () => acknowledge(true, "已发送") })
+    void handleSend(text, false, undefined, [], undefined, { id, received: () => acknowledge(true, "已发送") })
       .then(() => acknowledge(false, "未确认送达，请核对会话"))
       .catch(() => acknowledge(false, "发送失败，请查看工作台"));
   });
@@ -2045,6 +2128,7 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
 
   return (
     <main className="app-layout">
+      {viewer && <MediaViewer sessionId={activeSessionId} files={files} file={viewer} onAttach={attachExisting} onChange={setViewer} onClose={() => setViewer(null)} />}
       {deliverySessionId && deliverySessionId === mainSessionId && (
         <CrossChatDeliveriesDialog
           key={deliverySessionId}
@@ -2074,7 +2158,7 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
         isResizingSidebar={isResizingSidebar}
         sidebarWidth={sidebarWidth}
         sidebarView={sidebarView}
-        sessionId={sessionId}
+        sessionId={mainSessionId}
         files={files}
         skills={skills}
         onCloseSidebar={() => setIsSidebarOpen(false)}
@@ -2091,8 +2175,9 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
         adminEntryHref={adminEntryHref}
         onLogout={onLogout}
         onSidebarResizeStart={handleSidebarResizeStart}
-        getDownloadUrl={(fileId) => getDownloadUrl(sessionId, fileId)}
+        getDownloadUrl={(fileId) => getDownloadUrl(activeSessionId, fileId)}
         onPreviewFile={(file) => void handlePreviewFile(file)}
+        onAttach={attachExisting}
       />
 
       {selectedFile ? (
@@ -2165,6 +2250,7 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
         className={`main-content ${isDragging ? "is-drag-over" : ""}`}
         onDragEnter={(e) => {
           e.preventDefault();
+          if (!e.dataTransfer.types.includes("Files") || uploading || isSubagentView) return;
           if (!isDragging) {
             const fileCount = Array.from(e.dataTransfer.items || [])
               .filter((item) => item.kind === "file").length;
@@ -2193,7 +2279,7 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
           if (overlayExitTimer.current) { window.clearTimeout(overlayExitTimer.current); overlayExitTimer.current = null; }
           setOverlayVisible(false);
           if (e.dataTransfer.files?.length > 0) {
-            Array.from(e.dataTransfer.files).forEach((f) => void handleUpload(f));
+            addDraftFiles(Array.from(e.dataTransfer.files));
           }
         }}
       >
@@ -2233,7 +2319,7 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
                 </>
               )}
             </div>
-            <span className="drag-over-hint">{draggedNames.length > 1 ? `松开以添加 ${draggedNames.length} 个文件到工作区` : "松开以上传文件到工作区"}</span>
+            <span className="drag-over-hint">{draggedNames.length > 1 ? `松开以添加 ${draggedNames.length} 个附件` : "松开以添加附件"}</span>
           </div>
         ) : null}
         <header className={companionHeader ? "top-nav companion-header" : "top-nav"}>
@@ -2299,24 +2385,26 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
           <div className="connection-notice" role="status">{compactionProgress}</div>}
 
         <div className="chat-area chat-area--virtual" ref={setHistoryElement}>
-          <ChatTimeline
-            key={activeSessionId}
-            sessionId={activeSessionId}
-            scrollElement={historyElement}
-            scrollToLatestRef={scrollToLatestRef}
-            transcriptStore={transcriptStore}
-            historyPage={historyPage}
-            loading={loading}
-            messages={messages}
-            inferenceAttempts={inference.attemptsByRun}
-            onOpenInference={() => setInferenceSessionId(activeSessionId)}
-            subagents={subagents}
-            actionsDisabled={displayedBusy || loading || isSubagentView}
-            onOpenSubagent={(childSessionId) => openSubagentSession(childSessionId)}
-            onForkMessage={(messageId) => void handleForkFromMessage(messageId)}
-            onRerunFromMessage={(messageId) => void handleRerunFromMessage(messageId)}
-            onEditMessage={handleEditMessage}
-          />
+          <ChatMediaProvider sessionId={activeSessionId} files={files} open={setViewer}>
+            <ChatTimeline
+              key={activeSessionId}
+              sessionId={activeSessionId}
+              scrollElement={historyElement}
+              scrollToLatestRef={scrollToLatestRef}
+              transcriptStore={transcriptStore}
+              historyPage={historyPage}
+              loading={loading}
+              messages={messages}
+              inferenceAttempts={inference.attemptsByRun}
+              onOpenInference={() => setInferenceSessionId(activeSessionId)}
+              subagents={subagents}
+              actionsDisabled={displayedBusy || loading || isSubagentView}
+              onOpenSubagent={(childSessionId) => openSubagentSession(childSessionId)}
+              onForkMessage={(messageId) => void handleForkFromMessage(messageId)}
+              onRerunFromMessage={(messageId) => void handleRerunFromMessage(messageId)}
+              onEditMessage={handleEditMessage}
+            />
+          </ChatMediaProvider>
         </div>
 
         <div className="runtime-panels">
@@ -2377,10 +2465,14 @@ const composerDisabled = loading || !(sessionId || localSessionId || isNewSessio
           onStopSubagent={(subagent) => void handleStopSubagent(subagent)}
           onDestroySubagent={(subagent) => void handleDestroySubagent(subagent)}
           onExitSubagent={exitSubagentSession}
-          onSend={(text) => handleSend(text)}
+          onSend={(text) => handleSend(text, false, undefined, draftFiles)}
           onStop={() => void handleStop()}
           onRemoveQueued={handleRemoveQueued}
-          onUpload={(file) => void handleUpload(file)}
+          onUpload={addDraftFiles}
+          draftFiles={draftFiles}
+          sessionId={mainSessionId}
+          uploading={uploading}
+          onRemoveFile={index => setDraftFiles(current => current.filter((_, i) => i !== index))}
         />
       </section>
     </main>

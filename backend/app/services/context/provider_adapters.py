@@ -52,6 +52,10 @@ def native_request(config, messages: list[dict], chat: dict) -> dict:
         if not isinstance(content, str):
             # 多模态块的字段随协议而异，不能把 Chat 块直接塞进原生 text 字段。
             raise ValueError("原生协议当前只接受规范化文本消息；请通过文件工具读取附件")
+        if role == "user" and message.get("_images"):
+            from app.services.chat_media import image_blocks
+            converted.append({"role": role, "content": image_blocks(protocol, content, message["_images"])})
+            continue
         if protocol == "openai-responses":
             if role == "tool":
                 converted.append({"type": "function_call_output", "call_id": message["tool_call_id"], "output": content})
@@ -79,7 +83,7 @@ def native_request(config, messages: list[dict], chat: dict) -> dict:
                 converted.append({"role": role, "content": blocks})
     if protocol == "openai-responses":
         common.update(input=converted, max_output_tokens=chat["max_tokens"], store=False)
-        from app.services.context.model_profile import resolve_model_profile
+        from app.services.context.model_profile import deployment_profile, resolve_model_profile
         if resolve_model_profile(config).profile_id != "deepseek-thinking/v1":
             common.setdefault("include", ["reasoning.encrypted_content"])
         if chat.get("reasoning_effort") is not None:
@@ -87,6 +91,8 @@ def native_request(config, messages: list[dict], chat: dict) -> dict:
         if chat.get("tools"):
             common["tools"] = [{"type": "function", **tool["function"]} for tool in chat["tools"]]
             common["tool_choice"] = "auto"
+            if deployment_profile(config).get("image_generation") is True:
+                common["tools"].append({"type": "image_generation"})
     elif protocol == "anthropic-messages":
         if "stop" in common:
             stop = common.pop("stop")
@@ -114,7 +120,7 @@ def native_message(config, response: dict) -> dict:
                  for part in item.get("content", []) if part.get("type") == "output_text"]
         calls = [{"id": item["call_id"], "type": "function", "function": {"name": item["name"], "arguments": item["arguments"]}}
                  for item in items if item.get("type") == "function_call"]
-        saved_items = items
+        saved_items = [item for item in items if item.get("type") != "image_generation_call"]
     else:
         items = response.get("content", [])
         texts = [part.get("text", "") for part in items if part.get("type") == "text"]
@@ -157,6 +163,8 @@ class NativeStream:
             self.calls.add(item["call_id"])
             output.append(self._chunk({"tool_calls": [{"index": index, "id": item["call_id"],
                 "function": {"name": item["name"], "arguments": item["arguments"]}}]}))
+        elif item.get("type") == "image_generation_call" and item.get("result"):
+            output.append(self._chunk({"images": [{"type": "output_image", "b64_json": item["result"]}]}))
         elif item.get("type") == "message":
             for content_index, part in enumerate(item.get("content", [])):
                 if part.get("type") not in {"output_text", "refusal"}:
@@ -212,7 +220,7 @@ class NativeStream:
                 if self.stop_reason == "refusal":
                     reason = "refusal"
                 output.append(self._chunk(finish=reason, usage=self.usage,
-                    provider_payload={"binding": binding(self.config), "items": copy.deepcopy(items)}))
+                    provider_payload={"binding": binding(self.config), "items": [copy.deepcopy(item) for item in items if item.get("type") != "image_generation_call"]}))
         else:
             index = int(frame.get("index", 0))
             if kind == "message_start":

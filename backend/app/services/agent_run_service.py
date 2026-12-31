@@ -236,6 +236,7 @@ class AgentRunService:
         session: AgentSession,
         message: str,
         *,
+        attached_files: list[str] | None = None,
         replace_last_user_message: bool = False,
         client_message_id: str | None = None,
         reasoning_effort: str | None = None,
@@ -271,6 +272,8 @@ class AgentRunService:
                           client_message_id=client_message_id, reasoning_effort=reasoning_effort,
                           visible_user_message=visible_user_message, user_message_kind=user_message_kind,
                           emit_started=emit_started)
+            if attached_files:
+                inputs["attached_files"] = attached_files
             reserved = None
             try:
                 if settings.clustered:
@@ -767,6 +770,7 @@ class AgentRunService:
         session: AgentSession,
         message: str,
         *,
+        attached_files: list[str] | None = None,
         replace_last_user_message: bool = False,
         client_message_id: str | None = None,
         reasoning_effort: str | None = None,
@@ -789,6 +793,7 @@ class AgentRunService:
                 reasoning_effort=reasoning_effort,
                 visible_user_message=visible_user_message,
                 user_message_kind=user_message_kind,
+                **({"attached_files": attached_files} if attached_files else {}),
                 **({"resume_checkpoint": resume_checkpoint, "persist_user_message": False}
                    if resume_checkpoint else {}),
             ):

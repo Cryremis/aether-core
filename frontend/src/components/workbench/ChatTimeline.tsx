@@ -7,6 +7,7 @@ import { defaultRangeExtractor, useVirtualizer } from "@tanstack/react-virtual";
 import { Terminal as XTerm } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
+import { FileReference } from "./ChatMedia";
 import { NoticeMarkdown, copyTextToClipboard, MemoizedMarkdown, renderAssistantSegments, formatElapsedMs, formatTimestamp } from "../../pages/workbench/markdown";
 import type { AssistantBlock, ChatMessage } from "../../pages/workbench/types";
 import { useAppPreferences } from "../../i18n";
@@ -1180,6 +1181,7 @@ const TimelineRow = memo(function TimelineRow({
   return message.role === "user" ? (
     <div className="message-row user">
       <div className={`bubble user-bubble${editing ? " user-bubble--editing" : ""}`}>
+        {!!message.attached_files?.length && <div className="message-files">{message.attached_files.map(path => <FileReference key={path} path={path} inline />)}</div>}
         {editor ?? <MemoizedMarkdown content={message.content} />}
         {showMessageTimestamps && message.timestamp && <TimestampBadge timestamp={message.timestamp} />}
         {toolbar}

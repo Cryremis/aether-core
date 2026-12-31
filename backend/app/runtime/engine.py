@@ -451,6 +451,7 @@ class AgentEngine:
         replace_last_user_message: bool = False, client_message_id: str | None = None,
         persist_user_message: bool = True, visible_user_message: bool = True,
         user_message_kind: str = "user", reasoning_effort: str | None = None,
+        attached_files: list[str] | None = None,
         resume_checkpoint: dict | None = None,
     ) -> AsyncGenerator:
         started = time.perf_counter()
@@ -475,7 +476,7 @@ class AgentEngine:
                 replace_last_user_message=replace_last_user_message, client_message_id=client_message_id,
                 persist_user_message=persist_user_message, visible_user_message=visible_user_message,
                 user_message_kind=user_message_kind, reasoning_effort=reasoning_effort,
-                resume_checkpoint=resume_checkpoint):
+                attached_files=attached_files, resume_checkpoint=resume_checkpoint):
                 timeline.apply(items, event)
                 yield event
         except _RunAborted:
@@ -606,6 +607,7 @@ class AgentEngine:
         visible_user_message: bool = True,
         user_message_kind: str = "user",
         reasoning_effort: str | None = None,
+        attached_files: list[str] | None = None,
         resume_checkpoint: dict | None = None,
     ) -> AsyncGenerator:
         started_at = time.perf_counter()
@@ -659,6 +661,8 @@ class AgentEngine:
                 if visible_user_message and user_message_kind != "user":
                     committed_user_message["input_origin"] = user_message_kind
                 session.messages.append(committed_user_message)
+        if attached_files and committed_user_message is not None:
+            committed_user_message["attached_files"] = attached_files
         session.touch()
         await session_service.persist_async(session)
         if persist_user_message and committed_user_message is None:
@@ -805,6 +809,18 @@ class AgentEngine:
         from app.services.context.history_store import PRIVATE_READ_TOOLS
         # Keep retrieved material in tool role for the next model response only.
         private_results = {}
+        from app.services import chat_media
+        from app.services.context.model_profile import deployment_profile
+        vision_enabled = deployment_profile(llm_runtime).get("vision") is not False
+        media_notice_sent = False
+        generated_count = 0
+
+        async def compile_payload(messages):
+            if any(m.get("_image_refs") for m in messages):
+                messages = await durable_io(chat_media.prepare_images, session, messages, enabled=vision_enabled)
+            payload = llm_client._payload(llm_runtime, messages, tools, stream=True, reasoning_effort=reasoning_effort)
+            return messages, payload
+
         while True:
             turn_count += 1
 
@@ -972,13 +988,13 @@ class AgentEngine:
                 if prepared.compacted:
                     context_request["messages"] = [*system_messages, *session.messages, *request_tail]
                 try:
-                    prepared_payload = llm_client._payload(llm_runtime, prepared.messages, tools, stream=True, reasoning_effort=reasoning_effort)
+                    messages, prepared_payload = await compile_payload(prepared.messages)
                 except ContextOverflowError as exc:
                     prepared = await self._await_operation(session, run_id, context_pipeline.recover_request_budget(
                         exc, **context_request))
                     if prepared.compacted:
                         context_request["messages"] = [*system_messages, *session.messages, *request_tail]
-                    prepared_payload = llm_client._payload(llm_runtime, prepared.messages, tools, stream=True, reasoning_effort=reasoning_effort)
+                    messages, prepared_payload = await compile_payload(prepared.messages)
             except ContextOverflowError as exc:
                 for event in self._blocked_context_events(session, exc, turn_count, started_at):
                     yield event
@@ -990,9 +1006,13 @@ class AgentEngine:
                 # 摘要等待期间收到的插话先入账，重新编译，不消耗模型轮次。
                 turn_count -= 1
                 continue
-            messages = prepared.messages
+            if not media_notice_sent and any(len(m.get("_images", [])) < len(m.get("_image_refs", [])) for m in messages):
+                media_notice_sent = True
+                yield make_event(session, "media_notice", message="部分图片未传入模型，已保留文件路径。"
+                                 if vision_enabled else "当前模型未使用视觉输入，已切换为文件路径和工具处理。")
 
             assistant_content = ""
+            generated_links = []
             assistant_reasoning = None
             provider_payload = None
             attempt_id = f"attempt_{uuid.uuid4().hex}"
@@ -1074,6 +1094,9 @@ class AgentEngine:
                     timing.observe(chunk)
                     if isinstance(chunk.get("provider_payload"), dict):
                         provider_payload = chunk["provider_payload"]
+                        if generated_links and llm_runtime.api_format == "openai-responses":
+                            # 原生回放保留可引用的文件路径，排除生图结果中的大段 base64。
+                            provider_payload["items"].append({"role": "assistant", "content": "".join(generated_links)})
                         if active:
                             active.provider_payload = provider_payload
                     if self._run_is_aborted(session, run_id):
@@ -1127,7 +1150,22 @@ class AgentEngine:
                         yield make_event(session, "reasoning_delta", round=turn_count, delta=reasoning_delta,
                                          attempt_id=attempt_id, part_id=active_reasoning_block_id)
 
-                    content_delta = model_text(delta.get("content")) or ""
+                    parts = delta.get("content")
+                    images = chat_media.generated_images(delta)
+                    if images and isinstance(parts, list):
+                        parts = [part for part in parts if isinstance(part, dict) and isinstance(part.get("text"), str)]
+                    content_delta = model_text(parts) or ""
+                    if images:
+                        for encoded in images[:chat_media.MAX_IMAGES - generated_count]:
+                            generated_count += 1
+                            try:
+                                link = await durable_io(chat_media.save_generated_image, session, encoded)
+                                generated_links.append(link)
+                                content_delta += link
+                            except ValueError:
+                                content_delta += "\n\n图片格式无效或超过 5 MiB，无法保存。\n\n"
+                        files = await durable_io(file_service.list_sidebar_files, session)
+                        yield make_event(session, "files_snapshot", items=[item.model_dump(mode="json") for item in files])
                     if content_delta:
                         if active_reasoning_block_id:
                             yield make_event(session, "reasoning_completed", part_id=active_reasoning_block_id)
@@ -1179,6 +1217,15 @@ class AgentEngine:
                 await durable_io(history_store.save_attempt, session.session_id, attempt_id,
                     {"error_type": type(exc).__name__, "http_status": exc.response.status_code}, "failed")
                 error_message = self._extract_llm_error_message(exc)
+                if (vision_enabled and any(m.get("_images") for m in messages)
+                        and exc.response.status_code in {400, 413, 415, 422}
+                        and not (assistant_content or assistant_reasoning or tool_calls or provider_payload)
+                        and (exc.response.status_code in {413, 415} or any(word in error_message.lower()
+                             for word in ("image", "vision", "multimodal", "content must be a string", "图片", "图像", "多模态")))):
+                    vision_enabled = False
+                    media_notice_sent = False
+                    turn_count -= 1
+                    continue
                 negotiation_config = replace(llm_runtime, sampling={**llm_runtime.sampling, "reasoning_effort": reasoning_effort}) if reasoning_effort is not None else llm_runtime
                 negotiated = recover_optional_parameter(negotiation_config, error_message) if exc.response.status_code in {400, 422} else None
                 if negotiated and not (assistant_content or assistant_reasoning or tool_calls):
@@ -1912,6 +1959,8 @@ class AgentEngine:
                 content,
                 turn_index=turn_index,
             )
+            if message.get("attached_files"):
+                replacement["attached_files"] = message["attached_files"]
             if old_message_id:
                 replacement["message_id"] = old_message_id
             session.messages[index] = replacement

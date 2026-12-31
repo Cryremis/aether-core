@@ -26,7 +26,7 @@ export type AssistantSegment =
   | { id: string; kind: "tool"; block: Extract<AssistantBlock, { kind: "tool" }> };
 
 export type TranscriptMessage =
-  | { id: string; role: "user"; content: string; timestamp?: string | null }
+  | { id: string; role: "user"; content: string; attached_files?: string[]; timestamp?: string | null }
   | {
       id: string;
       role: "system_event";
@@ -57,7 +57,7 @@ export type TranscriptMessage =
     };
 
 export type PendingUserEcho =
-  | { id: string; role: "user"; content: string; timestamp?: string | null }
+  | { id: string; role: "user"; content: string; attached_files?: string[]; timestamp?: string | null }
   | {
       id: string;
       role: "elicitation_response";
@@ -69,10 +69,13 @@ export type PendingUserEcho =
 
 export type ChatMessage = TranscriptMessage | PendingUserEcho;
 
+export type DraftAttachment = File | FileItem;
+
 export type QueuedMessage = {
   id: string;
   content: string;
   queuedAt: number;
+  files?: DraftAttachment[];
 };
 
 export type ContextStatus = {

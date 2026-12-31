@@ -231,6 +231,7 @@ class TranscriptService:
             "id": str(message.get("message_id") or f"user-{index}"),
             "role": "user",
             "content": str(message.get("content") or ""),
+            **({"attached_files": message["attached_files"]} if message.get("attached_files") else {}),
             "timestamp": self._message_timestamp(message),
         }
 
