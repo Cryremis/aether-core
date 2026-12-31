@@ -99,6 +99,8 @@ class Settings(BaseSettings):
     max_concurrent_llm_requests_per_provider: int = Field(default=32, ge=0, le=4096)
     llm_queue_timeout_seconds: float = Field(default=10, gt=0, le=300)
     host_tool_timeout_seconds: int = 120
+    # 平台、工具名、请求方法及解析后的完整回调 URL 必须全部匹配。
+    verified_read_only_host_tools: list[tuple[int, str, str, str]] = Field(default_factory=list)
     tool_timeout_max_seconds: int = Field(default=1800, ge=1)
 
     storage_root: Path = Path("storage")

@@ -25,7 +25,7 @@ from app.sandbox.runner import sandbox_runner
 from app.services.artifact_service import artifact_service
 from app.services import personal_history
 from app.services.cross_chat_tools import DEFINITIONS as CROSS_CHAT_TOOLS, available as cross_chat_available, register_cross_chat_tools
-from app.services.durable_io import durable_io
+from app.services.durable_io import durable_io, finish_on_cancel
 from app.services.file_service import file_service
 from app.services.llm_config_service import RuntimeLlmConfig, llm_config_service
 from app.services.network_service import network_service
@@ -1447,12 +1447,38 @@ class ToolService:
             if state != "claimed":
                 return ToolExecutionResult.failure("tool.unknown", "工具执行状态待核对，未自动重复执行", code="TOOL_EFFECT_UNKNOWN",
                     message="该操作已开始但没有完整回执，请先核对实际状态，避免重复副作用")
-        result = await self._execute_with_timeout(session, tool_name, arguments, run_id=run_id,
-            tool_call_id=tool_call_id, output_event_callback=output_event_callback, catalog_snapshot=catalog_snapshot)
+        try:
+            result = await self._execute_with_timeout(session, tool_name, arguments, run_id=run_id,
+                tool_call_id=tool_call_id, output_event_callback=output_event_callback, catalog_snapshot=catalog_snapshot)
+        except asyncio.CancelledError:
+            # 只收尾本次已领取的、经服务端独立核验的只读请求。未知写入仍交给恢复流程。
+            if retain and run_id and tool_call_id and self._verified_read_only(session, tool_name, catalog_snapshot):
+                aborted = replace(ToolExecutionResult.aborted("只读查询已取消，未取得查询结果"),
+                                  result_ref={"run_id": run_id, "tool_call_id": tool_call_id})
+                await finish_on_cancel(durable_io(
+                    history_store.finish_tool, session.session_id, run_id, tool_call_id, asdict(aborted)))
+            raise
         if retain and run_id and tool_call_id:
             result = replace(result, result_ref={"run_id": run_id, "tool_call_id": tool_call_id})
             await durable_io(history_store.finish_tool, session.session_id, run_id, tool_call_id, asdict(result))
         return result
+
+    def _verified_read_only(self, session: AgentSession, name: str, catalog: ToolCatalogSnapshot | None) -> bool:
+        rules = settings.verified_read_only_host_tools
+        if not rules or not session.platform_id or catalog is None:
+            return False
+        descriptor = catalog.host_descriptors_by_name.get(name)
+        if (not descriptor or descriptor.get("kind") == "mcp" or self._registry.get_handler(name)
+                or name in {"web_search", "web_fetch"} or descriptor.get("name") != name):
+            return False
+        tags = descriptor.get("tags", [])
+        if "read-only" not in tags or "write" in tags:
+            return False
+        try:
+            url = self._resolve_host_url(session, descriptor["endpoint"], field_name="endpoint", require_base_url=True)
+        except (KeyError, RuntimeError):
+            return False
+        return (session.platform_id, name, descriptor.get("method", "POST"), url) in rules
 
     async def _execute_with_timeout(
         self,

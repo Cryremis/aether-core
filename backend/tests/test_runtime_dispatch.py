@@ -277,3 +277,61 @@ def test_dynamic_catalog_only_invalidates_request_tail(tmp_path):
     assert delta["shared_prefix_messages"] == len(history)
     assert delta["divergence_reason"] == "runtime_snapshot_changed"
     assert compare_prefix(before, capture(["probe_alpha"]))["divergence_reason"] == "unchanged"
+
+
+@pytest.mark.parametrize("mismatch", ["", "disabled", "platform", "method", "url", "name", "untagged", "write"])
+def test_cancelled_host_query_requires_exact_read_only_policy(tmp_path, monkeypatch, mismatch):
+    from app.core.config import settings
+    from app.services.context.history_store import history_store
+
+    initialize_isolated_runtime(tmp_path)
+    session = session_service.get_or_create()
+    session.platform_id = 3
+    session.host_context = {"extras": {"host_callback_base_url": "https://example.org/"}}
+    tags = {"untagged": [], "write": ["read-only", "write"]}.get(mismatch, ["read-only"])
+    session.host_tools = [{"name": "wait_for_status", "endpoint": "/wait", "tags": tags, "description": "wait"}]
+    rule = (4 if mismatch == "platform" else 3, "other" if mismatch == "name" else "wait_for_status",
+            "GET" if mismatch == "method" else "POST", "https://other.org/wait" if mismatch == "url" else "https://example.org/wait")
+    monkeypatch.setattr(settings, "verified_read_only_host_tools", [] if mismatch == "disabled" else [rule])
+    catalog = tool_service.create_catalog_snapshot(session)
+    started = asyncio.Event()
+    calls = []
+
+    async def wait(*args, **kwargs):
+        calls.append(1)
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(tool_service, "_invoke_host_tool", wait)
+
+    async def exercise():
+        def invoke():
+            return tool_service.execute(session, "wait_for_status", {}, run_id="run", tool_call_id="call",
+                                        catalog_snapshot=catalog)
+
+        task = asyncio.create_task(invoke())
+        await asyncio.wait_for(started.wait(), 3)
+        task.cancel("cancel host query")
+        with pytest.raises(asyncio.CancelledError, match="cancel host query"):
+            await task
+        receipt = history_store.tool_receipt(session.session_id, "run", "call")
+        replay = await invoke()
+        if mismatch:
+            assert receipt is None
+            assert replay.error.code == "TOOL_EFFECT_UNKNOWN"
+        else:
+            assert receipt["status"] == replay.status == "aborted"
+            assert replay.error.code == "TOOL_EXECUTION_ABORTED"
+            assert replay.result_ref == {"run_id": "run", "tool_call_id": "call"}
+        assert calls == [1]
+
+    asyncio.run(exercise())
+
+
+def test_verified_query_policy_environment(monkeypatch):
+    from app.core.config import Settings
+
+    monkeypatch.setenv("VERIFIED_READ_ONLY_HOST_TOOLS", '[[3,"wait","POST","https://example.org/wait"]]')
+    assert Settings(_env_file=None).verified_read_only_host_tools == [(3, "wait", "POST", "https://example.org/wait")]
+    monkeypatch.setenv("VERIFIED_READ_ONLY_HOST_TOOLS", '[]')
+    assert Settings(_env_file=None).verified_read_only_host_tools == []

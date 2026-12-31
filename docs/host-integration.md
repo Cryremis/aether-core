@@ -86,3 +86,19 @@ For a host that refreshes page tools, bind with:
 - Root README: product value, deployer overview, and capability positioning.
 - Built-in integration guide: copyable onboarding instructions for platform owners.
 - This file: internal notes for maintainers changing host bind behavior.
+
+
+### Cancellation of verified read-only host queries
+
+The server defaults to treating an interrupted tool without a receipt as an unknown effect.
+For a host callback independently verified to be side-effect free for every input, operators can set
+`VERIFIED_READ_ONLY_HOST_TOOLS` to a JSON list of exact tuples. For example,
+`[[3,"wait_for_status","POST","https://example.org/tools/wait_for_status"]]` identifies the platform ID,
+tool name, HTTP method and full resolved callback URL. Never place credentials in this setting.
+The host descriptor must also include the `read-only` tag and omit `write`.
+A tag alone, an HTTP verb, or the ability to run in parallel cannot authorize this behavior.
+
+When the running query is cancelled, AetherCore stores an aborted receipt before propagating cancellation.
+This does not indicate the status of the business task being queried. No invocation is replayed.
+Unrecognized tools, lost workers, and failed receipt writes still require reconciliation.
+To disable, restore the default `[]` and refresh the runtime. Existing recovery records are unchanged.
