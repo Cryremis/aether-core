@@ -291,7 +291,7 @@ def test_refresh_preserves_admission_and_never_stops_edge(failure):
     if failure == "worker":
         stack.run.side_effect = RuntimeError("missing library")
     if failure == "busy":
-        stack.run.side_effect = [None, None, RuntimeError("busy")]
+        stack.run.side_effect = [None] * 4 + [RuntimeError("busy")]
     if failure == "startup":
         stack.replace_runtime.side_effect = RuntimeError("unhealthy")
     if failure == "reopen":
@@ -302,7 +302,13 @@ def test_refresh_preserves_admission_and_never_stops_edge(failure):
         with pytest.raises((RuntimeError, ValueError)):
             stack.refresh(previous, "update")
     assert all(call.args[0] == "run" for call in stack.run.call_args_list)
-    assert stack.run.call_count == {"db": 0, "worker": 1, "check": 2}.get(failure, 3)
+    assert stack.run.call_count == {"db": 0, "worker": 1, "check": 4}.get(failure, 5)
+    previous.preflight.assert_not_called()
+    assert previous.probe_endpoints.called == (failure != "db")
+    if failure not in {"db", "worker"}:
+        assert previous.run.call_count == 2
+        assert stack.run.call_args_list[0].args[-3:] == ("resize", "--limit", "100")
+        assert "signature(configure).bind" in stack.run.call_args_list[1].args[-1]
     assert stack.replace_runtime.called == (failure in {"none", "startup", "reopen"})
     assert previous.replace_runtime.called == (failure == "startup")
     assert previous.gate.call_count == (0 if failure == "db" else 2 if failure == "startup" else 1)
@@ -311,6 +317,44 @@ def test_refresh_preserves_admission_and_never_stops_edge(failure):
         gate = previous.gate if failure == "startup" else stack.gate
         gate.assert_called_with("--limit", "100", "--rate", "20", "--revision", "9", "--reason", "update",
                                 "--allow", "platform:1", "--allow", "platform:6")
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("failure", [None, "protocol", "cold-start"])
+def test_refresh_legacy_peer_never_runs_new_control_commands(reverse, failure):
+    from unittest.mock import Mock
+
+    old, new = (release.Stack.__new__(release.Stack) for _ in range(2))
+    for stack, image in ((old, "legacy"), (new, "modern")):
+        stack.images = dict(runtime=image, db="db", edge="edge", sandbox="sandbox")
+        stack.verify_running_images = Mock()
+        stack.gate = Mock(return_value=dict(max_inflight=100, per_second=20, allowed=["platform:2"], revision=5))
+        stack.replace_runtime = Mock()
+        stack.probe_endpoints = Mock()
+        stack.run = Mock()
+    target, running = (old, new) if reverse else (new, old)
+    if failure == "protocol":
+        new.run.side_effect = [None, RuntimeError("unsupported idle check")]
+    if failure == "cold-start":
+        old.run.side_effect = RuntimeError("missing docker-init")
+
+    def switch():
+        target.refresh(running, "deploy", controller="previous" if reverse else "candidate")
+
+    if failure:
+        with pytest.raises(RuntimeError, match="unsupported|missing"):
+            switch()
+        target.replace_runtime.assert_not_called()
+        target.gate.assert_not_called()
+        assert not any("reason=sys.argv" in str(c) for c in new.run.call_args_list)
+    else:
+        switch()
+        target.replace_runtime.assert_called_once_with(100)
+        assert "reason=sys.argv" in str(new.run.call_args_list[-1])
+        assert new.run.call_args_list[-1].args[-2:] == ("5", "deploy")
+        assert target.gate.call_args.args[5] == "6"
+    running.gate.assert_called_once_with()
+    assert all("resize" not in str(c) and "idle_only" not in str(c) for c in old.run.call_args_list)
 
 
 @pytest.mark.parametrize("binary", [None, "docker"])
@@ -333,3 +377,29 @@ def test_cluster_collection_requires_confirmed_removal(monkeypatch, binary):
     with pytest.raises(runtime.RuntimeBusyError, match="Docker"):
         asyncio.run(service._collect_locked("test", reason="test"))
     save.assert_not_called()
+
+
+@pytest.mark.parametrize("value,expected", [(None, True), ("false", False)])
+def test_runtime_init_compose_switch(monkeypatch, tmp_path, value, expected):
+    import os
+    import subprocess
+
+    try:
+        release.compose_command()
+    except RuntimeError:
+        pytest.skip("Requires Compose v2.20+ to render the configuration")
+    monkeypatch.delenv("RUNTIME_INIT", raising=False)
+    env = dict.fromkeys(("DB_PASSWORD", "AUTH_SECRET_KEY", "ADMIN_PASSWORD", "CAPABILITY_SECRET_ENCRYPTION_KEY",
+                         "LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY", "NODE_ID", "PG_ADMIN_PASSWORD",
+                         "PUBLIC_URL", "SANDBOX_IMAGE", "RUNTIME_IMAGE"), "fixture")
+    env.update(BACKUP_DIR=tmp_path.as_posix(), DOCKER_GID="999")
+    if value is not None:
+        env["RUNTIME_INIT"] = value
+    cmd = [*release.compose_command(), "--env-file", os.devnull, "-p", "aether-render",
+           "-f", str(release.HERE / "compose.yaml"), "-f", str(release.HERE / "production.yaml"),
+           "config", "--format", "json"]
+    services = json.loads(subprocess.check_output(cmd, env={**os.environ, **env}, text=True))["services"]
+    for name in ("api", "worker", "scheduler", "monitor"):
+        assert services[name].get("init", False) is expected
+    assert services["monitor"]["stop_signal"] == "SIGINT"
+    assert "init" not in services["edge"] and "init" not in services["db"]

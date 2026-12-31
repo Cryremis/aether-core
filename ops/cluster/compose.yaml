@@ -38,7 +38,7 @@ x-env: &env
 x-safe: &safe
   image: "${RUNTIME_IMAGE:?}"
   restart: unless-stopped
-  init: true
+  init: ${RUNTIME_INIT:-true}
   read_only: true
   cap_drop: [ALL]
   security_opt: [no-new-privileges:true]
@@ -110,6 +110,8 @@ services:
     environment:
       EXPECTED_WORKERS: "${EXPECTED_WORKERS:-${LOCAL_WORKERS:-1}}"
       ALERT_WEBHOOK: "${ALERT_WEBHOOK:-}"
+    # Python handles SIGINT even as PID 1 on hosts without docker-init.
+    stop_signal: SIGINT
     command: ["python", "monitor.py"]
     depends_on:
       api: {condition: service_healthy}

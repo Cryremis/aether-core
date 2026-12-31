@@ -170,4 +170,14 @@ python ops/cluster/release.py --project "$PROJECT" --env-file "$ENV_FILE" --imag
 
 启动或健康检查明确失败会尝试恢复旧角色，核对新心跳和网关后按版本恢复原准入。超时、进程中断、并发关流或开闸结果未知时先查 status、实际镜像和任务，禁止盲目重启或强开。若准入关闭且确认无任务、无并发发布，按旧清单 start 和 preflight 后以当前版本恢复原租户、速率和上限。成功后需回退时交换清单，以相同流程操作。
 
+### 兼容旧运行时
+
+默认由目标镜像在一次性 API 容器内执行在线容量检查和空闲关闸。旧实例只需支持原有 rollout、worker 和关闸后的 preflight。回退到不支持 resize 或 idle_only 的版本时，交换清单后加 --controller previous，继续使用当前运行的新版镜像作控制器。先用 --check-only 检查两个镜像、控制器能力、实时容量和入口。任何检查失败都不要关流。仅限两版数据库结构和数据语义均兼容。
+
+```sh
+python ops/cluster/release.py --project "$PROJECT" --env-file "$ENV_FILE" --image-lock "$OLD_LOCK" refresh --previous-lock "$NEW_LOCK" --controller previous --reason "compatible rollback" --check-only
+```
+
+RUNTIME_INIT 默认为 true。仅当 Docker 守护进程缺少 docker-init 时，在隔离环境的独立环境文件中设置 RUNTIME_INIT=false。确认合并配置中 api、worker、scheduler 和 monitor 四个角色的 init 均关闭。独立验证 PID 1 的退出、子进程回收、健康检查与回退耗时，生产使用同一设置。关闭后由应用处理信号和子进程，宿主恢复 init 支持后移除此配置并在下次更新时验证。既有容器的停机信号不会被新配置更改，若演练超时请保留线上版本。
+
 迁移前在线运行 storage-audit 和检查未决恢复项，先处理不可读目录。历史 OverlayFS 的 work/work 须由宿主确认已卸载且仅为空占位后处理，禁止递归改权限、跳过备份错误或修改 upper。已生成的旧备份仍按随附权限清单恢复。

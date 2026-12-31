@@ -125,6 +125,9 @@ class Stack:
     def preflight(self, limit=0, min_model_slots=0, *, live=False):
         extra = ["--min-model-slots", str(min_model_slots)] if min_model_slots else []
         self.run("exec", "-T", "api", "python", "check.py", "resize" if live else "preflight", "--limit", str(limit), *extra)
+        self.probe_endpoints()
+
+    def probe_endpoints(self):
         for _ in range(12):
             try:
                 self.run("exec", "-T", "api", "python", "-c",
@@ -189,7 +192,9 @@ else:
 """, timeout=22)
         self.preflight(limit)
 
-    def refresh(self, previous, reason, *, check_only=False):
+    def refresh(self, previous, reason, *, check_only=False, controller="candidate"):
+        if controller not in {"candidate", "previous"}:
+            raise ValueError("Unknown refresh controller")
         if not self.images or not previous.images or self.images["runtime"] == previous.images["runtime"]:
             raise ValueError("Provide distinct pinned runtime images")
         if any(self.images[k] != previous.images[k] for k in ("db", "edge", "sandbox")):
@@ -199,20 +204,28 @@ else:
         limit = state["max_inflight"]
         if not limit or not state["allowed"]:
             raise ValueError("Expected live admission")
-        previous.preflight(limit, live=True)
-        candidate = ("run", "--rm", "--no-deps", "-T")
-        self.run(*candidate, "worker", "python", "check.py", "worker")
-        self.run(*candidate, "api", "python", "-c",
-                 "import app.main; from app.cluster.database import schema; schema()")
+        # 在线检查和原子关闸均由支持协议的锁定镜像执行。逆向回退时仍使用新版控制逻辑。
+        control = self if controller == "candidate" else previous
+        previous.probe_endpoints()
+        probe = ("run", "--rm", "--no-deps", "-T")
+        control.run(*probe, "api", "python", "check.py", "resize", "--limit", str(limit))
+        control.run(*probe, "api", "python", "-c",
+                    "from inspect import signature; from app.cluster.rollout import configure; "
+                    "signature(configure).bind(limit=0,rate=0,tenants=[],revision=1,reason='probe',idle_only=True)")
+        # 两个镜像都必须能在本次 Compose 配置下冷启动，含回退所需的旧镜像。
+        for stack in (self, previous):
+            stack.run(*probe, "worker", "python", "check.py", "worker")
+            stack.run(*probe, "api", "python", "-c",
+                      "import app.main; from app.cluster.database import schema; schema()")
         if check_only:
             return
         revision = state["revision"]
         # 新镜像在同一数据库事务内验空并关闭准入，旧版本无需预装新命令。
         start = time.monotonic()
-        self.run(*candidate, "api", "python", "-c",
-                 "import sys; from app.cluster.rollout import configure; "
-                 "configure(limit=0, rate=0, tenants=[], revision=int(sys.argv[1]), "
-                 "reason=sys.argv[2], idle_only=True)", str(revision), reason)
+        control.run(*probe, "api", "python", "-c",
+                    "import sys; from app.cluster.rollout import configure; "
+                    "configure(limit=0, rate=0, tenants=[], revision=int(sys.argv[1]), "
+                    "reason=sys.argv[2], idle_only=True)", str(revision), reason)
         reopen = ("--limit", str(limit), "--rate", str(state["per_second"]),
                   "--revision", str(revision + 1), "--reason", reason,
                   *(part for tenant in state["allowed"] for part in ("--allow", tenant)))
@@ -271,6 +284,8 @@ if __name__ == "__main__":
     refresh.add_argument("--previous-lock", required=True, type=Path)
     refresh.add_argument("--reason", required=True)
     refresh.add_argument("--check-only", action="store_true")
+    refresh.add_argument("--controller", choices=("candidate", "previous"), default="candidate",
+                         help="Pinned image providing live checks and idle close. Use previous for legacy rollback")
     for command in ("backup", "restore", "verify"):
         actions.add_parser(command).add_argument("name")
     for command in ("open", "resize", "close", "stop"):
@@ -303,7 +318,7 @@ if __name__ == "__main__":
             parser.error("Refresh requires a single host and --image-lock")
         previous = Stack(opts.project, env_file=opts.env_file, image_lock=opts.previous_lock)
         previous.validate_production()
-        stack.refresh(previous, opts.reason, check_only=opts.check_only)
+        stack.refresh(previous, opts.reason, check_only=opts.check_only, controller=opts.controller)
     elif opts.action == "resize":
         stack.resize(opts.limit, opts.rate, opts.revision, opts.reason, opts.min_model_slots)
     elif opts.action == "open":
