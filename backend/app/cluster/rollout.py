@@ -14,7 +14,7 @@ def status():
             FROM runtime_rollout""").fetchone())
 
 
-def configure(*, limit, rate, tenants, revision, reason):
+def configure(*, limit, rate, tenants, revision, reason, idle_only=False):
     allowed = sorted(set(tenants))
     if not reason or not reason.strip() or len(reason) > 256:
         raise ValueError("Provide a reason of 1..256 characters")
@@ -31,6 +31,17 @@ def configure(*, limit, rate, tenants, revision, reason):
         current = tx.execute("SELECT revision FROM runtime_rollout FOR UPDATE").fetchone()[0]
         if revision is not None and current != revision:
             raise ValueError("Stale revision, check rollout status")
+        if idle_only:
+            if limit or revision is None:
+                raise ValueError("Idle close requires a pinned revision and zero limit")
+            # 与 reserve 共用准入锁，消除检查和关闸之间抢进新任务的窗口。
+            if tx.execute("""SELECT EXISTS (SELECT FROM run_dispatch)
+                    OR EXISTS (SELECT FROM agent_runs WHERE status IN ('queued','running'))
+                    OR EXISTS (SELECT FROM shell_jobs WHERE state IN ('starting','running'))
+                    OR EXISTS (SELECT FROM run_recovery WHERE resolved_at IS NULL)
+                    OR EXISTS (SELECT FROM tool_resource_leases
+                               WHERE expires>extract(epoch FROM clock_timestamp()))""").fetchone()[0]:
+                raise ValueError("Cluster busy, admission unchanged")
         tx.execute("""UPDATE runtime_rollout SET revision=revision+1,max_inflight=?,per_second=?,
             allowed=?,
             tokens=CASE WHEN max_inflight=0 THEN ? ELSE LEAST(tokens,?) END,updated_at=clock_timestamp()""",

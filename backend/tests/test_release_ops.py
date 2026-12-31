@@ -271,3 +271,65 @@ def test_stop_aborts_without_disconnecting_users(monkeypatch, change, error):
     monkeypatch.setattr(stack, "run", lambda *args: pytest.fail("services stopped before drain"))
     with pytest.raises(error):
         stack.stop("upgrade", drain_timeout=0)
+
+
+@pytest.mark.parametrize("failure", ["none", "check", "worker", "busy", "startup", "reopen", "db"])
+def test_refresh_preserves_admission_and_never_stops_edge(failure):
+    from unittest.mock import Mock
+
+    previous = Mock()
+    previous.images = dict(runtime="old", db="db", edge="edge", sandbox="sandbox")
+    previous.gate.return_value = dict(max_inflight=100, per_second=20, allowed=["platform:1", "platform:6"],
+                                      revision=8)
+    stack = release.Stack.__new__(release.Stack)
+    stack.images = dict(previous.images, runtime="new")
+    stack.run = Mock()
+    stack.replace_runtime = Mock()
+    stack.gate = Mock()
+    if failure == "db":
+        stack.images["db"] = "other"
+    if failure == "worker":
+        stack.run.side_effect = RuntimeError("missing library")
+    if failure == "busy":
+        stack.run.side_effect = [None, None, RuntimeError("busy")]
+    if failure == "startup":
+        stack.replace_runtime.side_effect = RuntimeError("unhealthy")
+    if failure == "reopen":
+        stack.gate.side_effect = RuntimeError("revision changed")
+    if failure in {"none", "check"}:
+        stack.refresh(previous, "update", check_only=failure == "check")
+    else:
+        with pytest.raises((RuntimeError, ValueError)):
+            stack.refresh(previous, "update")
+    assert all(call.args[0] == "run" for call in stack.run.call_args_list)
+    assert stack.run.call_count == {"db": 0, "worker": 1, "check": 2}.get(failure, 3)
+    assert stack.replace_runtime.called == (failure in {"none", "startup", "reopen"})
+    assert previous.replace_runtime.called == (failure == "startup")
+    assert previous.gate.call_count == (0 if failure == "db" else 2 if failure == "startup" else 1)
+    assert stack.gate.called == (failure in {"none", "reopen"})
+    if failure in {"none", "startup"}:
+        gate = previous.gate if failure == "startup" else stack.gate
+        gate.assert_called_with("--limit", "100", "--rate", "20", "--revision", "9", "--reason", "update",
+                                "--allow", "platform:1", "--allow", "platform:6")
+
+
+@pytest.mark.parametrize("binary", [None, "docker"])
+def test_cluster_collection_requires_confirmed_removal(monkeypatch, binary):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+    from app.services import workspace_runtime_service as runtime
+
+    service = runtime.WorkspaceRuntimeService()
+    record = {"container_name": "test-container", "metadata": {}}
+    save = Mock()
+    monkeypatch.setattr(runtime, "settings", SimpleNamespace(clustered=True))
+    monkeypatch.setattr(runtime.store_service, "get_workspace_runtime", lambda _: record)
+    monkeypatch.setattr(runtime.store_service, "upsert_workspace_runtime", save)
+    monkeypatch.setattr(service, "_require_node", AsyncMock())
+    monkeypatch.setattr(service, "_resolve_docker_binary", lambda: binary)
+    process = SimpleNamespace(returncode=1, communicate=AsyncMock(return_value=(None, b"daemon unavailable")))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+    with pytest.raises(runtime.RuntimeBusyError, match="Docker"):
+        asyncio.run(service._collect_locked("test", reason="test"))
+    save.assert_not_called()

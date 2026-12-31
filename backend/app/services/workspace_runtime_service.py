@@ -699,16 +699,25 @@ class WorkspaceRuntimeService:
                     "-f",
                     container_name,
                     stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.PIPE,
                     **self._subprocess_kwargs(),
                 )
-                await process.communicate()
-                if process.returncode == 0:
+                _, error = await process.communicate()
+                # Docker 不可用时不能把状态写成已回收，只有明确不存在才能视为幂等成功。
+                missing = self._decode_output(error or b"").strip() in {
+                    f"Error response from daemon: No such container: {container_name}",
+                    f"Error: No such container: {container_name}",
+                }
+                if process.returncode == 0 or missing:
                     await asyncio.to_thread(market_skill_workspace.unmount_workspace, workspace_id)
+                elif settings.clustered:
+                    raise RuntimeBusyError(workspace_id, "无法确认容器已回收，请检查 Docker 后重试。", record)
                 elif (record.get("metadata", {}).get("runtime_spec") or {}).get("market_skill_views"):
                     if await self._inspect_container_state(container_name) is not None:
                         raise RuntimeBusyError(workspace_id, "旧技能挂载尚未释放，请等待容器退出。", record)
                     await asyncio.to_thread(market_skill_workspace.unmount_workspace, workspace_id)
+            elif settings.clustered:
+                raise RuntimeBusyError(workspace_id, "未找到 Docker，无法回收容器。", record)
         destroyed_at = utcnow_iso()
         status = "expired" if reason.endswith("_expired") else "collected"
         return store_service.upsert_workspace_runtime(

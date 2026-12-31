@@ -67,6 +67,9 @@ def test_rollout_enforces_global_limits_and_atomic_close(database):
         with ThreadPoolExecutor(6) as pool:
             accepted = list(filter(None, pool.map(submit, range(1, 12))))
         assert len(accepted) == rollout.status()["inflight"] == 3
+        with pytest.raises(ValueError, match="busy"):
+            rollout.configure(limit=0, rate=0, tenants=[], revision=rev, reason="refresh", idle_only=True)
+        assert rollout.status()["revision"] == rev
         rev = rollout.configure(limit=2, rate=100, tenants=["platform:99"],
                                 revision=rev, reason="resize while active")
         assert rollout.status()["inflight"] == 3
@@ -78,6 +81,9 @@ def test_rollout_enforces_global_limits_and_atomic_close(database):
         assert rollout.status()["inflight"] == 3
         for rid in accepted:
             dispatch.cancel(rid)
+        assert submit(0) is None
+        rev = rollout.configure(limit=3, rate=100, tenants=["platform:99"], revision=rev+1, reason="resume")
+        assert rollout.configure(limit=0, rate=0, tenants=[], revision=rev, reason="refresh", idle_only=True) == rev+1
         assert submit(0) is None
         rollout.configure(limit=10, rate=1, tenants=["platform:98", "platform:99"],
                           revision=rev+1, reason="test")

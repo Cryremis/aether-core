@@ -1,0 +1,12 @@
+ARG RUNTIME_BASE
+FROM ${RUNTIME_BASE}
+USER 0
+WORKDIR /srv/backend
+RUN rm -rf /srv/backend/app /srv/skills
+COPY app ./app
+COPY storage/built_in_skills /srv/skills
+COPY check.py monitor.py ./
+COPY requirements.lock pyproject.toml /tmp/
+RUN python -m pip install --disable-pip-version-check --no-index --require-hashes -r /tmp/requirements.lock && python -m pip check
+USER 10001:10001
+RUN python -c "import app.cluster.rollout"

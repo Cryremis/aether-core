@@ -536,6 +536,24 @@ class MarketSkillWorkspace:
                     subprocess.run(["umount", str(merged)], check=True, capture_output=True, timeout=15)
                 shutil.rmtree(slot)
 
+    @staticmethod
+    def _release_overlay_work(slot: Path) -> None:
+        # 只在成功卸载后移除内核创建的空白占位目录。非空、链接或其他权限均保留。
+        work = slot / "work"
+        if work.is_symlink() or work.is_mount():
+            return
+        placeholder = work / "work"
+        try:
+            info = placeholder.lstat()
+            if stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0:
+                placeholder.rmdir()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            import errno
+            if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                raise
+
     def unmount_workspace(self, workspace_id: str) -> None:
         root = self._workspace_root(workspace_id)
         if not root.exists():
@@ -544,6 +562,7 @@ class MarketSkillWorkspace:
             for path in list(root.glob("*/*/merged")) + list(root.glob("*/*/*/merged")):
                 if os.path.ismount(path):
                     subprocess.run(["umount", str(path)], check=True, capture_output=True, timeout=15)
+                    self._release_overlay_work(path.parent)
 
     def delete_workspace(self, workspace_id: str) -> None:
         self.unmount_workspace(workspace_id)

@@ -156,6 +156,78 @@ class Stack:
         return self.gate("--limit", str(limit), "--rate", str(rate), "--revision", str(revision),
                          "--reason", reason, *tenants)
 
+    def verify_running_images(self):
+        for role in ("api", "worker", "scheduler", "monitor", "db", "edge"):
+            ids = self.run("ps", "-q", role, capture=True).splitlines()
+            if not ids:
+                raise RuntimeError(f"Missing running {role}")
+            expected = self.images.get(role, self.images["runtime"])
+            actual = subprocess.check_output(
+                ["docker", "inspect", "--format", "{{.Image}} {{.State.Running}}", *ids],
+                text=True, timeout=10).splitlines()
+            if actual != [f"{expected} true"] * len(ids):
+                raise RuntimeError(f"Unexpected live image or state for {role}")
+
+    def replace_runtime(self, limit):
+        # 保留入口和数据库。旧进程心跳在退出后仍可能存活 15 秒，只接受启动后的新心跳。
+        self.run("up", "-d", "--no-deps", "--pull", "never", "api", "worker", "scheduler", "monitor",
+                 timeout=60)
+        self.verify_running_images()
+        self.run("exec", "-T", "api", "python", "-c", """
+import os, time
+from app.cluster.database import transaction
+with transaction() as tx:
+    start = tx.execute('SELECT clock_timestamp()').fetchone()[0]
+for _ in range(60):
+    with transaction() as tx:
+        roles = [row[0] for row in tx.execute('SELECT role FROM runtime_members WHERE last_seen>?', (start,))]
+    if roles.count('worker') == int(os.environ['EXPECTED_WORKERS']) and roles.count('scheduler') == 1:
+        break
+    time.sleep(.25)
+else:
+    raise RuntimeError('Missing fresh runtime heartbeats')
+""", timeout=22)
+        self.preflight(limit)
+
+    def refresh(self, previous, reason, *, check_only=False):
+        if not self.images or not previous.images or self.images["runtime"] == previous.images["runtime"]:
+            raise ValueError("Provide distinct pinned runtime images")
+        if any(self.images[k] != previous.images[k] for k in ("db", "edge", "sandbox")):
+            raise ValueError("Refresh only supports application updates")
+        previous.verify_running_images()
+        state = previous.gate()
+        limit = state["max_inflight"]
+        if not limit or not state["allowed"]:
+            raise ValueError("Expected live admission")
+        previous.preflight(limit, live=True)
+        candidate = ("run", "--rm", "--no-deps", "-T")
+        self.run(*candidate, "worker", "python", "check.py", "worker")
+        self.run(*candidate, "api", "python", "-c",
+                 "import app.main; from app.cluster.database import schema; schema()")
+        if check_only:
+            return
+        revision = state["revision"]
+        # 新镜像在同一数据库事务内验空并关闭准入，旧版本无需预装新命令。
+        start = time.monotonic()
+        self.run(*candidate, "api", "python", "-c",
+                 "import sys; from app.cluster.rollout import configure; "
+                 "configure(limit=0, rate=0, tenants=[], revision=int(sys.argv[1]), "
+                 "reason=sys.argv[2], idle_only=True)", str(revision), reason)
+        reopen = ("--limit", str(limit), "--rate", str(state["per_second"]),
+                  "--revision", str(revision + 1), "--reason", reason,
+                  *(part for tenant in state["allowed"] for part in ("--allow", tenant)))
+        try:
+            self.replace_runtime(limit)
+        except (subprocess.CalledProcessError, RuntimeError, ValueError):
+            print("Candidate failed, restoring previous runtime", flush=True)
+            previous.replace_runtime(limit)
+            previous.gate(*reopen)
+            raise
+        # 开闸结果未知时不能回滚容器，避免打断已经开始的新任务。
+        self.gate(*reopen)
+        print(f"Refresh including gate transaction: {time.monotonic() - start:.2f}s", flush=True)
+
+
     def stop(self, reason, *, drain_timeout=3600):
         # 排空时仍需保留宿主回调、事件流、查询及取消入口。
         if drain_timeout < 0:
@@ -195,6 +267,10 @@ if __name__ == "__main__":
     actions = parser.add_subparsers(dest="action", required=True)
     for command in ("migrate", "start", "preflight", "status"):
         actions.add_parser(command)
+    refresh = actions.add_parser("refresh")
+    refresh.add_argument("--previous-lock", required=True, type=Path)
+    refresh.add_argument("--reason", required=True)
+    refresh.add_argument("--check-only", action="store_true")
     for command in ("backup", "restore", "verify"):
         actions.add_parser(command).add_argument("name")
     for command in ("open", "resize", "close", "stop"):
@@ -222,6 +298,12 @@ if __name__ == "__main__":
         stack.snapshot(opts.action, opts.name)
     elif opts.action == "status":
         stack.gate()
+    elif opts.action == "refresh":
+        if opts.distributed or not opts.image_lock:
+            parser.error("Refresh requires a single host and --image-lock")
+        previous = Stack(opts.project, env_file=opts.env_file, image_lock=opts.previous_lock)
+        previous.validate_production()
+        stack.refresh(previous, opts.reason, check_only=opts.check_only)
     elif opts.action == "resize":
         stack.resize(opts.limit, opts.rate, opts.revision, opts.reason, opts.min_model_slots)
     elif opts.action == "open":

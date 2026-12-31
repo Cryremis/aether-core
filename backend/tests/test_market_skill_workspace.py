@@ -164,3 +164,21 @@ def test_real_docker_market_install_paths_copy_up_revoke_and_restore(tmp_path, m
             docker("rm", "-f", name, check=False)
         for ws in workspaces:
             market_skill_workspace.unmount_workspace(ws.workspace_id)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="OverlayFS requires POSIX permissions")
+def test_overlay_work_only_removes_empty_kernel_placeholder(tmp_path):
+    work = tmp_path / "work" / "work"
+    work.mkdir(parents=True)
+    market_skill_workspace._release_overlay_work(tmp_path)
+    assert work.is_dir()
+    (work / "keep").touch()
+    work.chmod(0)
+    try:
+        market_skill_workspace._release_overlay_work(tmp_path)
+    finally:
+        work.chmod(0o700)
+    (work / "keep").unlink()
+    work.chmod(0)
+    market_skill_workspace._release_overlay_work(tmp_path)
+    assert not work.exists()
